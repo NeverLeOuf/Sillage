@@ -1,0 +1,16 @@
+SILLAGE, VERSION D’ESSAI - LINUX (CachyOS / Arch), carte AMD, sans le son
+
+1. Installer les outils (une seule fois) :
+   sudo pacman -S --needed gst-plugins-good gst-plugins-bad gst-plugin-va gst-plugin-pipewire mangohud
+   Si pacman affiche une erreur 404, mettez d'abord le système à jour : sudo pacman -Syu
+
+2. Tester le PC, 30 secondes, sans jeu :
+   ~/sillage-linux/sillage test
+   Choisissez l'écran du jeu dans la fenêtre qui s'ouvre.
+
+3. Ouvrir le menu (enregistrer, mesurer les FPS, réglages) :
+   ~/sillage-linux/sillage
+
+rapport.txt : système, carte, versions des outils, résultats. gstreamer.txt : détail technique du dernier essai.
+Les vidéos sont dans le dossier « videos ». Pour changer d'écran, supprimez ecran-choisi.txt.
+Désinstaller : supprimez le dossier sillage-linux et ~/.cache/sillage.

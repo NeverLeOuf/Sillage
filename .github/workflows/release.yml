@@ -1,0 +1,45 @@
+# Teste chaque envoi. Sur main, si le numéro de version de Cargo.toml est nouveau,
+# publie une release avec le fichier Linux et le fichier Windows.
+name: Tests et release
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg gcc-mingw-w64-x86-64
+      - run: rustup target add x86_64-pc-windows-gnu
+      - run: tests/flux.sh
+      - run: cargo test --locked
+      - run: cargo check --locked --tests --target x86_64-pc-windows-gnu
+  release:
+    if: github.event_name == 'push'
+    needs: tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        run: |
+          v=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "$v" >/dev/null 2>&1; then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.version.outputs.new == 'true'
+        env:
+          V: ${{ steps.version.outputs.v }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 musl-tools
+          rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-musl
+          ./release.sh sortie
+          (cd "sortie/$V" && sha256sum * > SHA256SUMS.txt)
+          notes="notes/$V.md"; [ -f "$notes" ] || { echo "Il manque $notes"; exit 1; }
+          gh release create "$V" "sortie/$V"/* --target "$GITHUB_SHA" --title "Sillage $V" --notes-file "$notes" --prerelease

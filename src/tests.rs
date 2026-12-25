@@ -1,0 +1,128 @@
+use crate::bits::*;
+use crate::mp4::Mp4Writer;
+use std::io::Cursor;
+
+/// Sépare un flux de test en images grâce aux délimiteurs que ffmpeg y a mis.
+fn units(codec: Codec, d: &[u8]) -> Vec<Vec<u8>> {
+    let mark: &[u8] = match codec {
+        Codec::H264 => &[0, 0, 0, 1, 9],
+        Codec::Hevc => &[0, 0, 0, 1, 0x46],
+        Codec::Av1 => &[0x12, 0],
+    };
+    if codec == Codec::Av1 {
+        // Parcours OBU par OBU : 0x12 0x00 peut apparaître dans les données.
+        let (mut out, mut i): (Vec<Vec<u8>>, usize) = (vec![], 0);
+        while i < d.len() {
+            let (mut n, mut size, mut k) = (0, 0usize, i + 1);
+            loop {
+                size |= ((d[k] & 127) as usize) << n;
+                n += 7;
+                k += 1;
+                if d[k - 1] < 128 { break }
+            }
+            if d[i..].starts_with(mark) { out.push(vec![]) }
+            out.last_mut().unwrap().extend(&d[i..k + size]);
+            i = k + size;
+        }
+        return out;
+    }
+    let at: Vec<usize> = (0..d.len()).filter(|&i| d[i..].starts_with(mark)).chain([d.len()]).collect();
+    at.windows(2).map(|w| d[w[0]..w[1]].to_vec()).collect()
+}
+
+#[test]
+fn mux() {
+    let dir = std::env::var("STREAMS").unwrap_or("/tmp/s".into());
+    for (file, codec) in [("a.h264", Codec::H264), ("a.hevc", Codec::Hevc), ("a.av1", Codec::Av1), ("b.av1", Codec::Av1)] {
+        let d = std::fs::read(format!("{dir}/{file}")).unwrap();
+        let mut w = Mp4Writer::new(Cursor::new(vec![]), codec, 1920, 1080, 60);
+        let u = units(codec, &d);
+        assert_eq!(u.len(), 150, "{file}");
+        for x in &u { w.push(to_sample(codec, x)).unwrap(); }
+        assert_eq!(w.coded_size().1, if file == "b.av1" { 1082 } else { 1080 });
+        let (n, c) = w.finish().unwrap();
+        assert_eq!(n, 150);
+        std::fs::write(format!("{dir}/{file}.mp4"), c.into_inner()).unwrap();
+        // Même vidéo, mais « plantage » avant la fin : jamais finalisée.
+        let mut w = Mp4Writer::new(std::fs::File::create(format!("{dir}/{file}.crash.mp4")).unwrap(), codec, 1920, 1080, 60);
+        for x in &u { w.push(to_sample(codec, x)).unwrap(); }
+    }
+}
+
+#[test]
+fn escape() {
+    assert_eq!(unescape(&[1, 0, 0, 3, 0, 0, 3, 1]), [1, 0, 0, 0, 0, 1]);
+}
+
+/// Écrit les flux de test au format lu par le faux pilote (mock/mock.c).
+#[test]
+#[cfg(not(windows))]
+fn write_mock_streams() {
+    for (file, codec) in [("a.h264", Codec::H264), ("a.hevc", Codec::Hevc), ("b.av1", Codec::Av1)] {
+        let u = units(codec, &std::fs::read(format!("/tmp/s/{file}")).unwrap());
+        let mut off = vec![0u32];
+        u.iter().for_each(|x| off.push(off.last().unwrap() + x.len() as u32));
+        let mut out: Vec<u8> = off.iter().flat_map(|o| o.to_le_bytes()).collect();
+        u.iter().for_each(|x| out.extend(x));
+        std::fs::write(format!("/tmp/s/{}.units", codec.name()), out).unwrap();
+    }
+}
+
+#[test]
+fn bench_numbers() {
+    // 990 images à 2 ms et 10 à 10 ms : le 1 % le plus lent tourne à 100 FPS.
+    let mut csv = String::from("Application,ProcessID,SwapChainAddress,FrameTime\n");
+    for i in 0..1000 { csv += &format!("jeu.exe,1,0xA,{}\n", if i % 100 == 7 { 10.0 } else { 2.0 }); }
+    for _ in 0..200 { csv += "jeu.exe,1,0xB,50\n"; }
+    let r = crate::bench::parse_csv(&csv).unwrap();
+    assert!((r.avg - 1e6 / 2080.0).abs() < 1e-6 && (r.low1 - 100.0).abs() < 1e-6, "{r:?}");
+    assert!(crate::bench::parse_csv("a,b\n1,2").is_err());
+    let v1 = crate::bench::parse_csv(&csv.replace("FrameTime", "msBetweenPresents")).unwrap();
+    assert_eq!(v1, r);
+}
+
+/// Encodeur complet contre le faux pilote AMD, puis fichier MP4.
+#[test]
+#[cfg(windows)]
+fn encoder_with_mock() {
+    use crate::amf::*;
+    use crate::common::Quality;
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    for codec in Codec::ALL {
+        for (_, quality) in Quality::ALL.iter().enumerate() {
+            let s = Settings { codec, width: 1920, height: 1080, fps: 60, quality: quality.0 };
+            let e = unsafe { Encoder::new(8 as *mut _, &s) }.unwrap();
+            assert!(!e.headers.is_empty());
+            let out = std::fs::File::create(format!("Z:/tmp/s/mock-{}.mp4", codec.name())).unwrap();
+            let mut w = Mp4Writer::new(out, codec, 1920, 1080, 60);
+            w.set_headers(e.headers.clone());
+            let (mut sent, mut got) = (0, 0);
+            loop {
+                while sent < 150 && unsafe { e.submit(8 as *mut _, sent * 10_000_000 / 60) }.unwrap() { sent += 1; }
+                if sent == 150 { e.drain(); }
+                match e.output().unwrap() {
+                    Some(d) if d.is_empty() => {}
+                    Some(d) => { got += 1; w.push(to_sample(codec, &d)).unwrap(); }
+                    None => break,
+                }
+            }
+            assert_eq!((got, w.finish().unwrap().0), (150, 150));
+        }
+    }
+    unsafe {
+        let h = LoadLibraryW(w!("amfrt64.dll")).unwrap();
+        type F = unsafe extern "C" fn() -> i32;
+        let f = |n| std::mem::transmute::<_, F>(GetProcAddress(h, n).unwrap())();
+        assert_eq!((f(s!("mock_live")), f(s!("mock_unknown"))), (0, 0), "objets non libérés, réglages inconnus");
+        assert!(f(s!("mock_props")) > 100);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn driver_version_line() {
+    let t = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\0000\r\n    RadeonSoftwareVersion    REG_SZ    26.12.1\r\n";
+    assert_eq!(crate::app::parse_reg(t).as_deref(), Some("26.12.1"));
+    assert_eq!(crate::app::parse_reg("ERROR"), None);
+}
