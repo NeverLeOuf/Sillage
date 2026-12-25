@@ -18,7 +18,41 @@ jobs:
       - run: rustup target add x86_64-pc-windows-gnu
       - run: tests/flux.sh
       - run: cargo test --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flux
+          path: /tmp/s/a.h264
       - run: cargo check --locked --tests --target x86_64-pc-windows-gnu
+  # Les services de Windows (son AAC, capture, canal nommé) n'existent pas sous Wine.
+  windows:
+    needs: tests
+    runs-on: windows-latest
+    env:
+      STREAMS: ${{ github.workspace }}\flux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: flux
+          path: flux
+      - run: cargo test --locked audio_video_sync
+      - run: cargo test --locked windows_pc -- --ignored --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: son-windows
+          path: flux/*.mp4
+  # Le bip du micro doit commencer à 1,000 s, avec l'encodeur de Windows aussi.
+  son:
+    needs: windows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: son-windows
+          path: son
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: tests/calage.sh son/son.mp4
   # L'AppImage est construite sur Ubuntu mais doit marcher sur un Arch à jour.
   appimage:
     runs-on: ubuntu-24.04
@@ -60,7 +94,7 @@ jobs:
         run: tail -n 40 /tmp/pw.log /tmp/wp.log /tmp/portail.log
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [tests, arch]
+    needs: [tests, arch, son]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
