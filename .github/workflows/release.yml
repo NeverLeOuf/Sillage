@@ -53,11 +53,11 @@ jobs:
           path: paquets
       - run: |
           pacman -Syu --noconfirm --needed pipewire wireplumber gst-plugin-pipewire gst-plugins-base mesa libva dbus ffmpeg \
-            gcc pkgconf python-dbus python-gobject procps-ng
+            gcc pkgconf python-dbus python-gobject procps-ng gdb
           chmod +x paquets/*
           tests/arch.sh paquets/livree.AppImage paquets/essai.AppImage
       - if: failure()
-        run: tail -n 40 /tmp/pw.log /tmp/wp.log /tmp/portail.log
+        run: tail -n 40 /tmp/pw.log /tmp/wp.log /tmp/portail.log; ps -ef; grep -v '^\[New' /tmp/blocage.txt | cut -c1-220
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [tests, arch]

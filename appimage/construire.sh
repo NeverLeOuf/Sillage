@@ -17,7 +17,9 @@ unset LD_LIBRARY_PATH
 # libva, libdrm et libpipewire viennent du système : ils doivent correspondre à son pilote et à son bureau.
 # GLib aussi : ses bibliothèques (glib, gobject, gio...) doivent toutes avoir la même version, et une GLib
 # plus récente que celle de la compilation convient toujours.
-strip --strip-unneeded $U/bin/* $U/lib/*.so* $U/lib/gstreamer-1.0/*.so 2>/dev/null || true
+# Le programme d'essai garde ses noms de fonctions, pour comprendre un blocage.
+[ -n "${ESSAI:-}" ] || strip --strip-unneeded $U/bin/*
+strip --strip-unneeded $U/lib/*.so* $U/lib/gstreamer-1.0/*.so 2>/dev/null || true
 cp $here/FDK-AAC.txt $U/share/licenses/
 cp $P/{GStreamer-LGPL,PipeWire-MIT,SOURCES}.txt $U/share/licenses/
 cp /usr/share/doc/liborc-0.4-0t64/copyright $U/share/licenses/liborc.txt
