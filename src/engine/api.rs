@@ -1,0 +1,182 @@
+//! Le contrat entre le moteur et l'interface.
+//!
+//! L'interface ne fait que deux choses : lire une copie de [`State`] et envoyer des [`Command`].
+//! Elle ne connaît ni GStreamer, ni PipeWire, ni AMF, et n'attend jamais le moteur.
+
+use crate::bits::Codec;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub enum Command {
+    /// Ouvre le choix du système (sous Wayland, seul le bureau connaît la liste des fenêtres).
+    ChooseSource(SourceKind),
+    /// Enregistre les réglages. Ceux de l'image s'appliquent au prochain démarrage.
+    SetSettings(Settings),
+    StartRecording,
+    StopRecording,
+    /// Garde en mémoire les dernières secondes, sans rien écrire sur le disque.
+    SetReplay(bool),
+    /// Écrit dans un fichier les secondes gardées en mémoire.
+    SaveClip,
+    StartStream,
+    StopStream,
+    SetAudio(Track, AudioTrack),
+    DismissAlert,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum SourceKind {
+    Window,
+    Screen,
+}
+
+/// Pistes son, dans l'ordre où elles sont écrites après le mélange.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Track {
+    /// Tout ce que joue le PC, sauf les applications vocales.
+    Game,
+    Mic,
+    /// Discord, TeamSpeak, Mumble...
+    Voice,
+}
+
+impl Track {
+    pub const ALL: [Track; 3] = [Track::Game, Track::Mic, Track::Voice];
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AudioTrack {
+    pub enabled: bool,
+    /// 1.0 = niveau d'origine.
+    pub volume: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quality {
+    Low,
+    Medium,
+    High,
+    VeryHigh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Service {
+    Twitch,
+    YouTube,
+    /// Adresse RTMP libre, dans `Settings::stream_url`.
+    Custom,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub codec: Codec,
+    pub quality: Quality,
+    pub fps: u32,
+    pub audio: [AudioTrack; 3],
+    /// Écrit aussi chaque piste à part, pour le montage. La première piste est toujours le mélange.
+    pub separate_tracks: bool,
+    pub clip_seconds: u32,
+    /// `None` : dossier Vidéos/Sillage.
+    pub folder: Option<PathBuf>,
+    pub service: Service,
+    pub stream_url: String,
+    /// Gardée dans un fichier que seul l'utilisateur peut lire. Ne jamais l'afficher en clair.
+    pub stream_key: String,
+    pub stream_kbps: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            codec: Codec::Av1,
+            quality: Quality::High,
+            fps: 60,
+            audio: [AudioTrack { enabled: true, volume: 1.0 }; 3],
+            separate_tracks: true,
+            clip_seconds: 30,
+            folder: None,
+            service: Service::Twitch,
+            stream_url: String::new(),
+            stream_key: String::new(),
+            stream_kbps: 6000,
+        }
+    }
+}
+
+/// Tout ce que l'interface peut afficher.
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub settings: Settings,
+    /// Source retenue. `None` : rien de choisi, il faut montrer le choix en premier.
+    pub source: Option<Source>,
+    /// La capture démarre ou attend la réponse du bureau.
+    pub busy: bool,
+    pub recording: Option<Recording>,
+    pub replay: Option<Replay>,
+    pub last_clip: Option<PathBuf>,
+    pub last_recording: Option<PathBuf>,
+    pub stream: Option<Stream>,
+    /// Niveau de chaque piste, de 0 à 1. À zéro quand rien ne tourne.
+    pub levels: [f32; 3],
+    /// Raccourci de clip attribué par le bureau, par exemple « Alt+F10 ».
+    pub clip_shortcut: Option<String>,
+    pub alert: Option<Alert>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub kind: SourceKind,
+    /// Dimensions et fréquence, connues une fois la capture lancée.
+    pub size: Option<(u32, u32)>,
+    pub max_fps: Option<f64>,
+    /// L'image reste sur la carte graphique (sinon le processeur la copie, ce qui coûte des FPS).
+    pub direct: Option<bool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Recording {
+    pub since: Instant,
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Replay {
+    /// Secondes déjà gardées, jusqu'à `Settings::clip_seconds`.
+    pub seconds: f32,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamStatus {
+    Connecting,
+    Live,
+    /// Coupure : le moteur réessaie tout seul.
+    Reconnecting,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stream {
+    pub status: StreamStatus,
+    pub since: Option<Instant>,
+    pub kbps: u32,
+    /// Images non envoyées parce que la connexion ne suit pas.
+    pub dropped: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Alert {
+    pub level: Level,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warning,
+    /// L'enregistrement ou le stream s'est arrêté.
+    Error,
+}

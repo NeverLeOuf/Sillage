@@ -1,6 +1,6 @@
 //! Lecture minimale des flux H.264, HEVC et AV1 : juste ce qu'il faut pour écrire un MP4.
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Codec {
     H264,
     Hevc,

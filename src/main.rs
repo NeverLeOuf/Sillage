@@ -5,6 +5,7 @@
 mod bench;
 mod bits;
 mod common;
+mod engine;
 mod mp4;
 
 #[cfg(windows)]
