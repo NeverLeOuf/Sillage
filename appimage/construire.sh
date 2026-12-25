@@ -13,7 +13,7 @@ for l in $(ldd $U/bin/gst-* $U/lib/gstreamer-1.0/*.so $U/libexec/* | awk '{print
 for l in glib-2.0.so.0 gobject-2.0.so.0 gmodule-2.0.so.0 ffi.so.8 pcre2-8.so.0 orc-0.4.so.0; do cp -L $S/lib$l $U/lib/; done
 unset LD_LIBRARY_PATH
 # Essai sur un système dont PipeWire est trop ancien.
-[ -z "${ESSAI:-}" ] || cp -L $2/pw/b/src/pipewire/libpipewire-0.3.so.0 $U/lib/
+[ -z "${ESSAI:-}" ] || cp -L $2/pw-*/b/src/pipewire/libpipewire-0.3.so.0 $U/lib/
 # libva, libdrm et libpipewire viennent du système : ils doivent correspondre à son pilote et à son bureau.
 strip --strip-unneeded $U/bin/* $U/lib/*.so* $U/lib/gstreamer-1.0/*.so $U/libexec/* 2>/dev/null || true
 cp $P/{GStreamer-LGPL,PipeWire-MIT,SOURCES}.txt $U/share/licenses/

@@ -159,6 +159,7 @@ struct Recorder {
     logs: PathBuf,
     started: Instant,
     cpu0: f64,
+    fps: u32,
     _portal: Portal,
 }
 
@@ -205,10 +206,11 @@ fn pipeline(o: &Options, gpu: &Gpu, fd: i32, node: u32, path: &Path, dmabuf: boo
     let fps = o.fps;
     let input = if dmabuf { "video/x-raw(memory:DMABuf)" } else { "video/x-raw" };
     let surface = if post == "videoconvert" { "video/x-raw,format=I420" } else { "video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709" };
-    // Le bureau est prié de ne pas envoyer 360 images/s, puis videorate donne un rythme constant
+    // Le bureau est prié de ne pas envoyer 360 images/s. Il refuse une limite plus haute que la fréquence de
+    // l'écran : dans ce cas, le deuxième choix prend tout ce que l'écran donne. Ensuite videorate donne un rythme constant
     // AVANT la conversion : on ne convertit que les images gardées.
     let text = format!(
-        "pipewiresrc fd={fd} path={node} do-timestamp=true ! {input},max-framerate={fps}/1 ! \
+        "pipewiresrc fd={fd} path={node} do-timestamp=true ! {input},max-framerate={fps}/1;{input} ! \
          videorate skip-to-first=true ! {input},framerate={fps}/1 ! {post} ! {surface} ! \
          queue max-size-buffers=4 max-size-time=0 max-size-bytes=0 ! {} ! {parse} ! \
          queue max-size-buffers=0 max-size-time=5000000000 max-size-bytes=0 ! mp4mux ! filesink buffer-mode=2",
@@ -234,6 +236,13 @@ fn log_tail(p: &Path) -> String {
         l = t.lines().rev().take(3).collect();
     }
     l.join("\n    ")
+}
+
+/// Images par seconde que le bureau accepte d'envoyer, d'après le journal de GStreamer.
+pub fn screen_limit(log: &str) -> Option<f64> {
+    let line = log.lines().filter(|l| l.contains("pipewiresrc0.GstPad:src: caps")).last()?;
+    let (n, d) = line.split("max-framerate=(fraction)").nth(1)?.split([',', ' ']).next()?.split_once('/')?;
+    Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?).filter(|v| *v > 0.0)
 }
 
 impl Recorder {
@@ -300,7 +309,7 @@ impl Recorder {
             std::thread::sleep(Duration::from_millis(50));
         }
         let cpu0 = cpu_of(child.id());
-        Ok(Recorder { child, path, logs, started: Instant::now(), cpu0, _portal: portal })
+        Ok(Recorder { child, path, logs, started: Instant::now(), cpu0, fps: o.fps, _portal: portal })
     }
 
     fn alive(&mut self) -> bool {
@@ -334,6 +343,13 @@ impl Recorder {
             bytes as f64 * 8.0 / 1e6 / info.seconds.max(0.001), cpu,
             if direct { "restée sur la carte graphique" } else { "copiée par le processeur (plus lent)" }
         );
+        if let Some(hz) = screen_limit(&text).filter(|hz| hz + 1.0 < self.fps as f64) {
+            log!(
+                "  Attention : l'écran choisi est réglé sur {hz:.0} Hz, donc la vidéo à {} images/s contient des images répétées.\n  \
+                 Choisissez l'écran du jeu, ou changez sa fréquence dans les réglages d'affichage du bureau.",
+                self.fps
+            );
+        }
         Ok(())
     }
 }

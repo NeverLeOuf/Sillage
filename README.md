@@ -2,7 +2,7 @@
 
 Un enregistreur de jeu léger pour Linux et Windows, pensé pour les joueurs qui ne veulent pas perdre de FPS.
 
-> **Version d'essai.** Elle n'enregistre pas encore le son. Elle demande une carte AMD et n'a pas encore été essayée sur une vraie carte. Les objectifs ci-dessous restent à prouver.
+> **Version d'essai.** Elle n'enregistre pas encore le son. Elle demande une carte AMD. Le premier essai réel, sous Linux et KDE, a réussi à 60 images/s ; la version Windows n'a pas encore été essayée sur une vraie carte. Les objectifs ci-dessous restent à prouver.
 
 ## Objectifs
 
@@ -51,7 +51,7 @@ tests/flux.sh && cargo test   # demande ffmpeg
 ./release.sh sortie           # construit l'AppImage et le fichier Windows
 ```
 
-`appimage/` compile les composants embarqués et assemble l'AppImage. `tests/linux.sh` essaie toute la chaîne Linux sans carte AMD. `mock/mock.c` est un faux pilote AMF pour les tests Windows sous Wine.
+`appimage/` compile les composants embarqués et assemble l'AppImage. `tests/faux_kwin.c` imite la négociation du format avec KDE. `tests/linux.sh` essaie toute la chaîne Linux sans carte AMD. `mock/mock.c` est un faux pilote AMF pour les tests Windows sous Wine.
 
 **Publier une version :** changez le numéro dans `Cargo.toml`, ajoutez `notes/vX.Y.Z.md`, puis envoyez sur `main`. GitHub publie alors les fichiers Linux et Windows ensemble.
 
