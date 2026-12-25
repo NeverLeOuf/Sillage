@@ -11,8 +11,9 @@ MOTEUR=1 FAUX_ECRAN= XDG_RUNTIME_DIR=$(mktemp -d) dbus-run-session "$1" essai 2>
 grep -q "aucune carte AMD" /tmp/livree.txt
 ! grep -iE "symbol|cannot open shared|Failed to load|manque ou est trop ancien" /tmp/livree.txt
 echo "== AppImage d'essai : enregistrement et clip complets =="
-# Bloqué au bout de 45 secondes : on montre où.
-(sleep 45; p=$(pgrep -f 'moteur codec=av1' | while read -r q; do [ "$(cat /proc/$q/comm)" = AppRun ] || [ "$(cat /proc/$q/comm)" = sillage ] && echo $q; done | tail -1)
+export GST_DEBUG=2,pipewire*:4 GST_DEBUG_FILE=/tmp/gst.log GST_DEBUG_NO_COLOR=1
+# Bloqué au bout de 25 secondes : on montre où.
+(sleep 25; p=$(pgrep -f 'moteur codec=av1' | while read -r q; do [ "$(cat /proc/$q/comm)" = AppRun ] || [ "$(cat /proc/$q/comm)" = sillage ] && echo $q; done | tail -1)
  [ -z "$p" ] || gdb -batch -ex 'set debuginfod enabled off' -ex 'thread apply all bt 25' -p "$p" >/tmp/blocage.txt 2>&1) &
 dbus-run-session "$here/moteur.sh" "$2" codec=av1 clip=15 fenetre clips enregistrer 5 clip arreter 1 2>&1 | grep -v Svt
 n=0
