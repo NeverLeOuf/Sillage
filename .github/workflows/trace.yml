@@ -4,7 +4,7 @@ permissions: {contents: read, actions: read}
 jobs:
   arch:
     runs-on: ubuntu-24.04
-    container: {image: "archlinux:latest", options: "--init --cap-add SYS_PTRACE"}
+    container: {image: "archlinux:latest", options: "--init --privileged --ulimit rtprio=95 --ulimit memlock=-1"}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
