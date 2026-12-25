@@ -12,7 +12,7 @@ clone GStreamer/gstreamer $GST gst & clone PipeWire/pipewire $PW pw-$PW & wait
   -Dbase=enabled -Dgood=enabled -Dbad=enabled -Dtools=enabled \
   -Dgstreamer:tools=enabled -Dgstreamer:check=enabled -Dgstreamer:coretracers=disabled \
   -Dgst-plugins-base:videorate=enabled -Dgst-plugins-base:videoconvertscale=enabled \
-  -Dgst-plugins-good:isomp4=enabled -Dgst-plugins-bad:va=enabled -Dgst-plugins-bad:videoparsers=enabled \
+  -Dgst-plugins-base:app=enabled -Dgst-plugins-bad:va=enabled -Dgst-plugins-bad:videoparsers=enabled \
   ${ESSAI:+-Dgst-plugins-bad:svtav1=enabled} >gst.log 2>&1 || { tail -30 gst.log; exit 1; }
 ninja -C gst/b install >>gst.log 2>&1 || { tail -30 gst.log; exit 1; }
 export PKG_CONFIG_PATH="$P/lib/pkgconfig"

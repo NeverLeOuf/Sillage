@@ -58,8 +58,8 @@ fn apply(s: &mut State, c: Command) {
         }
         Command::StopRecording => s.last_recording = s.recording.take().map(|r| r.path),
         Command::SetReplay(on) => s.replay = on.then_some(Replay { seconds: 0.0, bytes: 0 }),
-        Command::SaveClip if s.replay.is_some() => s.last_clip = Some(folder.join("Clip 2026-12-25 21-47.mp4")),
-        Command::SaveClip => {
+        Command::SaveClip(_) if s.replay.is_some() => s.last_clip = Some(folder.join("Clip 2026-12-25 21-47.mp4")),
+        Command::SaveClip(_) => {
             s.alert = Some(Alert { level: Level::Warning, text: "Activez d'abord les clips.".into() });
         }
         Command::StartStream if s.settings.stream_key.is_empty() => {
@@ -72,6 +72,7 @@ fn apply(s: &mut State, c: Command) {
         Command::StopStream => s.stream = None,
         Command::SetAudio(t, a) => s.settings.audio[t as usize] = a,
         Command::DismissAlert => s.alert = None,
+        Command::Check => s.check = Some(Check { running: false, lines: vec!["6 essais réussis sur 6".into()] }),
         Command::Quit => {}
     }
 }

@@ -19,12 +19,14 @@ pub enum Command {
     StopRecording,
     /// Garde en mémoire les dernières secondes, sans rien écrire sur le disque.
     SetReplay(bool),
-    /// Écrit dans un fichier les secondes gardées en mémoire.
-    SaveClip,
+    /// Écrit dans un fichier les dernières secondes gardées en mémoire. `None` : tout.
+    SaveClip(Option<u32>),
     StartStream,
     StopStream,
     SetAudio(Track, AudioTrack),
     DismissAlert,
+    /// Essaie tous les encodeurs (environ 40 s). Le compte rendu arrive ligne par ligne dans `State::check`.
+    Check,
     /// Termine proprement les fichiers en cours. Voir `Engine::quit`.
     Quit,
 }
@@ -130,6 +132,15 @@ pub struct State {
     /// Octets libres sur le disque des vidéos.
     pub free_disk: Option<u64>,
     pub alert: Option<Alert>,
+    pub check: Option<Check>,
+    /// Augmente quand l'utilisateur relance l'app alors qu'elle tourne déjà : il faut montrer la fenêtre.
+    pub show_requests: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Check {
+    pub running: bool,
+    pub lines: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

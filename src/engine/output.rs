@@ -236,6 +236,14 @@ impl ReplayBuffer {
     }
 }
 
+/// Retire ce qui précède la dernière image clé située avant `from`.
+pub fn keep_last(packets: &mut Vec<Packet>, from: i64) {
+    if let Some(i) = packets.iter().rposition(|p| is_key(p) && pts(p) <= from) {
+        // Le son de cet instant est arrivé après l'image : il est plus loin dans la liste.
+        packets.drain(..i);
+    }
+}
+
 pub fn write_clip(path: &Path, f: &Format, packets: &[Packet]) -> Result<(), String> {
     let run = || -> std::io::Result<usize> {
         let mut m = Muxer::create(path, f)?;

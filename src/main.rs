@@ -1,5 +1,5 @@
 //! Sillage : enregistre un jeu avec la puce vidéo AMD et mesure ce que ça coûte en FPS.
-//! Windows : app.rs, capture.rs, amf.rs. Linux : linux.rs.
+//! Windows : app.rs, capture.rs, amf.rs. Linux : linux.rs. Le moteur est dans engine/.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod bench;
@@ -20,8 +20,6 @@ mod capture;
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "linux")]
-mod ui;
 
 #[cfg(test)]
 mod tests;
@@ -32,20 +30,10 @@ macro_rules! log {
     ($($a:tt)*) => { $crate::log_line(&format!($($a)*)) };
 }
 
-/// Affiche une ligne, dans le terminal et dans la fenêtre s'il y en a une.
-#[macro_export]
-macro_rules! say {
-    ($($a:tt)*) => {{
-        let line = format!($($a)*);
-        println!("{line}");
-        #[cfg(target_os = "linux")]
-        $crate::ui::push(&line);
-    }};
-}
 
 pub fn log_line(s: &str) {
     use std::io::Write;
-    crate::say!("{s}");
+    println!("{s}");
     if cfg!(test) {
         return;
     }

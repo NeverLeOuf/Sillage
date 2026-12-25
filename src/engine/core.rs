@@ -5,8 +5,8 @@
 use super::api::*;
 use super::audio::{Block, Mixer, Tracks};
 use super::live::Live;
-use super::linux::{desktop, portal, sound, video};
-use super::output::{write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
+use super::linux::{check, desktop, portal, remote, sound, video};
+use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
 use super::Engine;
 use crate::bits::Codec;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,9 @@ pub enum Msg {
     SoundLost(String),
     ClipSaved(Res<PathBuf>),
     Shortcut(Option<String>),
+    /// Ordre venu d'un autre lancement de Sillage.
+    Remote(String),
+    Checked(Res<Option<String>>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -122,9 +125,13 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
             let _ = a.send(Msg::Shortcut(key));
         },
         move || {
-            let _ = b.send(Msg::User(Command::SaveClip));
+            let _ = b.send(Msg::User(Command::SaveClip(None)));
         },
     );
+    let a = tx.clone();
+    remote::listen(move |w| {
+        let _ = a.send(Msg::Remote(w.into()));
+    });
     let engine = Engine { tx: tx.clone(), state: state.clone(), thread: Default::default() };
     let thread = std::thread::Builder::new().name("moteur".into()).spawn(move || {
         let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source };
@@ -214,6 +221,35 @@ impl Core {
                 self.edit(|s| s.clip_shortcut = k);
                 Ok(())
             }
+            Msg::Remote(w) => {
+                let on = |h: &Hub| (h.file.is_some(), h.live.is_some(), h.replay.is_some());
+                let (file, live, replay) = on(&self.hub.lock().unwrap());
+                match w.as_str() {
+                    "clip" => self.command(Command::SaveClip(None)),
+                    "enregistrer" => self.command(if file { Command::StopRecording } else { Command::StartRecording }),
+                    "stream" => self.command(if live { Command::StopStream } else { Command::StartStream }),
+                    "clips" => self.command(Command::SetReplay(!replay)),
+                    _ => {
+                        self.edit(|s| s.show_requests += 1);
+                        Ok(())
+                    }
+                }
+            }
+            Msg::Checked(r) => {
+                self.edit(|s| {
+                    s.busy = false;
+                    if let Some(c) = &mut s.check {
+                        c.running = false;
+                    }
+                });
+                r.and_then(|token| {
+                    if let Some(s) = &mut self.source {
+                        s.token = token;
+                        return save("source.json", s);
+                    }
+                    Ok(())
+                })
+            }
         };
         if let Err(e) = r {
             self.alert(Level::Error, e);
@@ -275,7 +311,8 @@ impl Core {
                 self.release();
                 Ok(())
             }
-            Command::SaveClip => self.save_clip(),
+            Command::SaveClip(n) => self.save_clip(n),
+            Command::Check => self.check(),
             Command::StartStream => self.start_stream().inspect_err(|_| {
                 self.edit(|s| s.stream = None);
                 self.release();
@@ -291,6 +328,25 @@ impl Core {
             }
             Command::Quit => Ok(()),
         }
+    }
+
+    fn check(&mut self) -> Res<()> {
+        if self.session.is_some() {
+            return Err("arrêtez d'abord l'enregistrement, les clips et le stream".into());
+        }
+        let (kind, token) = self.source.as_ref().map_or((SourceKind::Screen, None), |s| (s.kind, s.token.clone()));
+        self.edit(|s| (s.busy, s.check) = (true, Some(Check { running: true, lines: vec![] })));
+        let (state, tx) = (self.state.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let r = check::run(kind, token, |l| {
+                crate::log_line(&l);
+                if let Some(c) = &mut state.lock().unwrap().check {
+                    c.lines.push(l);
+                }
+            });
+            let _ = tx.send(Msg::Checked(r));
+        });
+        Ok(())
     }
 
     fn chosen(&mut self, saved: SavedSource, thumbnail: Option<Thumbnail>) -> Res<()> {
@@ -446,7 +502,7 @@ impl Core {
         Ok(())
     }
 
-    fn save_clip(&mut self) -> Res<()> {
+    fn save_clip(&mut self, seconds: Option<u32>) -> Res<()> {
         let ready = self.hub.lock().unwrap().replay.is_some();
         let Some(s) = self.session.as_ref().filter(|_| ready) else {
             return Err("activez d'abord les clips".into());
@@ -457,6 +513,9 @@ impl Core {
             std::thread::sleep(LATE_SOUND);
             let mut packets = hub.lock().unwrap().replay.as_ref().map(ReplayBuffer::snapshot).unwrap_or_default();
             packets.retain(|p| !matches!(p, Packet::Video(v) if v.pts > end));
+            if let Some(n) = seconds {
+                keep_last(&mut packets, end - n as i64 * 1_000_000_000);
+            }
             let r = write_clip(&path, &format, &packets).map(|_| path);
             let _ = tx.send(Msg::ClipSaved(r));
         });

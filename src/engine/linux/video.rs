@@ -25,7 +25,8 @@ pub fn init() -> Res<()> {
         let dir = std::env::var_os("APPDIR").map(|d| PathBuf::from(d).join("usr")).filter(|d| d.join("lib/gstreamer-1.0").is_dir());
         if let Some(d) = dir {
             std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", d.join("lib/gstreamer-1.0"));
-            std::env::set_var("GST_PLUGIN_SCANNER_1_0", d.join("libexec/gst-plugin-scanner"));
+            // Lecture des modules dans ce programme : un programme à part prendrait les bibliothèques du système.
+            std::env::set_var("GST_REGISTRY_FORK", "no");
             std::env::set_var("GST_REGISTRY_1_0", crate::home().join("gstreamer-registre.bin"));
             std::env::remove_var("GST_PLUGIN_PATH");
             std::env::remove_var("GST_PLUGIN_PATH_1_0");
@@ -395,6 +396,29 @@ fn configure(e: &gst::Element, s: &EncoderSpec) {
     }
 }
 
+/// Réduit une image RGBA à 640 pixels de large au plus, en moyennant les pixels.
+fn shrink(data: &[u8], w: usize, h: usize, stride: usize) -> crate::engine::api::Thumbnail {
+    let tw = w.min(640);
+    let th = (h * tw / w).max(1);
+    let mut rgba = Vec::with_capacity(tw * th * 4);
+    for y in 0..th {
+        let rows = y * h / th..((y + 1) * h / th).max(y * h / th + 1);
+        for x in 0..tw {
+            let cols = x * w / tw..((x + 1) * w / tw).max(x * w / tw + 1);
+            let mut sum = [0u32; 4];
+            for r in rows.clone() {
+                for c in cols.clone() {
+                    let i = r * stride + c * 4;
+                    (0..4).for_each(|k| sum[k] += data[i + k] as u32);
+                }
+            }
+            let n = (rows.len() * cols.len()) as u32;
+            rgba.extend(sum.map(|v| (v / n) as u8));
+        }
+    }
+    crate::engine::api::Thumbnail { width: tw as u32, height: th as u32, rgba }
+}
+
 /// Une image fixe de la source, réduite, pour l'interface.
 pub fn thumbnail(portal: &Portal) -> Option<crate::engine::api::Thumbnail> {
     init().ok()?;
@@ -403,7 +427,7 @@ pub fn thumbnail(portal: &Portal) -> Option<crate::engine::api::Thumbnail> {
     src.set_property("path", portal.node.to_string());
     let raw = caps("video/x-raw").ok()?;
     let scale = make("videoconvertscale").ok()?;
-    let c: gst::Caps = "video/x-raw,format=RGBA,width=640,pixel-aspect-ratio=1/1".parse().ok()?;
+    let c: gst::Caps = "video/x-raw,format=RGBA".parse().ok()?;
     let sink = gst_app::AppSink::builder().caps(&c).sync(false).max_buffers(1).build();
     let pipeline = gst::Pipeline::new();
     let chain = [&src, &raw, &scale, sink.upcast_ref::<gst::Element>()];
@@ -416,8 +440,7 @@ pub fn thumbnail(portal: &Portal) -> Option<crate::engine::api::Thumbnail> {
         let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(s.buffer()?, &info).ok()?;
         let (w, h, stride) = (info.width(), info.height(), frame.plane_stride()[0] as usize);
         let data = frame.plane_data(0).ok()?;
-        let rgba = (0..h as usize).flat_map(|y| data[y * stride..y * stride + w as usize * 4].iter().copied()).collect();
-        Some(crate::engine::api::Thumbnail { width: w, height: h, rgba })
+        Some(shrink(data, w as usize, h as usize, stride))
     });
     let _ = pipeline.set_state(gst::State::Null);
     image

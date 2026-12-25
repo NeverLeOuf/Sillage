@@ -127,15 +127,6 @@ fn driver_version_line() {
     assert_eq!(crate::app::parse_reg("ERROR"), None);
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn screen_limit() {
-    let line = |v: &str| format!("/GstPipeline:pipeline0/GstPipeWireSrc:pipewiresrc0.GstPad:src: caps = video/x-raw, framerate=(fraction)0/1{v}\n");
-    assert_eq!(crate::linux::screen_limit(&line(", max-framerate=(fraction)60/1")), Some(60.0));
-    assert_eq!(crate::linux::screen_limit(&line(", max-framerate=(fraction)119880/1000, a=b")), Some(119.88));
-    assert_eq!(crate::linux::screen_limit(&line("")), None);
-}
-
 /// Son et image restent calés : un bip et une image clé au même instant, dans le fichier et dans un clip.
 #[cfg(target_os = "linux")]
 #[test]

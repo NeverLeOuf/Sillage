@@ -12,7 +12,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg gcc-mingw-w64-x86-64
+      - run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg gcc-mingw-w64-x86-64 clang \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev
       - run: rustup target add x86_64-pc-windows-gnu
       - run: tests/flux.sh
       - run: cargo test --locked
@@ -42,7 +44,7 @@ jobs:
         env:
           V: ${{ steps.version.outputs.v }}
         run: |
-          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 python3-venv ninja-build flex bison squashfs-tools \
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 clang python3-venv ninja-build flex bison squashfs-tools \
             libglib2.0-dev liborc-0.4-dev libva-dev libdrm-dev libgudev-1.0-dev libpipewire-0.3-dev libdbus-1-dev
           rustup target add x86_64-pc-windows-gnu
           ./release.sh sortie

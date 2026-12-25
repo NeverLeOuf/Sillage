@@ -6,8 +6,9 @@ set -euo pipefail
 cd "$(dirname "$0")"; out=$(realpath -m "$1"); v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 w=x86_64-pc-windows-gnu; d="$out/v$v"; t=$(mktemp -d)
 [ -e "$d" ] && { echo "v$v existe déjà : changez le numéro dans Cargo.toml"; exit 1; }
-cargo build --locked --release; cargo build --locked --release --target $w
 c=$(realpath -m "${COMPOSANTS:-target/composants}"); appimage/composants.sh "$c"
+PKG_CONFIG_PATH="$c/prefixe/lib/pkgconfig" cargo build --locked --release
+cargo build --locked --release --target $w
 mkdir -p "$d" "$t/sillage-windows"
 appimage/construire.sh target/release/sillage "$c" "$d/Sillage-v$v-x86_64.AppImage"
 cp target/$w/release/sillage.exe "$t/sillage-windows/"
