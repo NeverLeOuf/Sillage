@@ -1,16 +1,24 @@
 #!/bin/bash
 export APPIMAGE_EXTRACT_AND_RUN=1 PY=/usr/bin/python3 WPC=/usr/share/wireplumber HOME=$(mktemp -d) WIREPLUMBER_DEBUG=3
 here=$PWD/tests
+export FAUSSE_CARTE=1
+essai() { # nom, classe, options du programme factice, lecteur
+  echo "##### $1"
+  sed "s#\"Video/Source\"#\"$2\"#; $3" tests/faux_kwin.c > /tmp/fk.c; gcc -O2 -w /tmp/fk.c -o /tmp/fk $(pkg-config --cflags --libs libpipewire-0.3) || return
+  /tmp/fk 144 0x0200000000000002 0 >/tmp/noeud 2>/tmp/fk.err & sleep 1
+  n=$(cat /tmp/noeud); echo "noeud $n"
+  timeout -s INT 12 gst-launch-1.0 pipewiresrc path=$n num-buffers=30 ! video/x-raw ! fakesink 2>&1 | grep -E "Execution|ERROR|error|Interrupt" | head -5
+  pw-dump | python3 -c "import json,sys; [print(o['info']['props'].get('node.name'),o['info'].get('state'),o['info'].get('error')) for o in json.load(sys.stdin) if o['type'].endswith('Node') and 'Video' in str(o['info']['props'].get('media.class'))]; "
+  cat /tmp/fk.err | tail -3; pkill -x fk; sleep 1
+}
+export -f essai
 cat > /tmp/dedans.sh <<'F'
-(sleep 9; echo "=== liens"; pw-link -l; pw-cli ls Node | grep -E "id |node.name|media.class"; pw-dump | grep -A60 -i '"node.name": "\(faux\|kwin\|sillage\|pipewiresrc\)' | head -150) >/tmp/graphe.txt 2>&1 &
-PIPEWIRE_DEBUG=3 timeout 20 "$@"
+essai "comme avant" Video/Source
+essai "classe de KWin" Stream/Output/Video
+essai "sans conversion" Stream/Output/Video "s/PW_STREAM_FLAG_ALLOC_BUFFERS/PW_STREAM_FLAG_ALLOC_BUFFERS | PW_STREAM_FLAG_NO_CONVERT/"
+essai "sans modificateur" Video/Source "s/zzz//"
 F
-chmod +x /tmp/dedans.sh
-sed -i 's#^timeout 100 "$1"#bash /tmp/dedans.sh "$1"#' tests/moteur.sh
-timeout 40 dbus-run-session tests/moteur.sh $PWD/paquets/essai.AppImage codec=av1 fenetre 1 >/tmp/sortie.txt 2>&1
-echo "##### sortie"; grep -v Svt /tmp/sortie.txt | tail -60 | cut -c1-260
-echo "##### graphe"; cat /tmp/graphe.txt | head -120
-echo "##### portail"; cat /tmp/portail.log
-echo "##### wp"; grep -v alsa /tmp/wp.log | grep -iE "video|faux|sillage|pipewiresrc|warn|^E|^W" | tail -50 | cut -c1-260
-echo "##### pw"; tail -20 /tmp/pw.log | cut -c1-260
+timeout 100 dbus-run-session tests/son.sh bash /tmp/dedans.sh 2>&1 | cut -c1-250
+echo "##### noyau"; ls -ld /dev/shm; ulimit -a | grep -E "lock|open"
+grep -iE "faux|error|fail" /tmp/pw.log /tmp/wp.log | grep -v rt.c | tail -20 | cut -c1-250
 exit 1
