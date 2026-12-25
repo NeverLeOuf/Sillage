@@ -2,28 +2,24 @@
 //! L'interface ne parle qu'à [`Engine`], avec les types de [`api`].
 
 pub mod api;
-#[cfg(target_os = "linux")]
 pub mod audio;
-#[cfg(target_os = "linux")]
-mod core;
+pub mod check;
+pub mod core;
 mod fake;
-#[cfg(target_os = "linux")]
-pub mod linux;
-#[cfg(target_os = "linux")]
 pub mod live;
-#[cfg(target_os = "linux")]
 pub mod output;
+pub mod video;
+
+/// Ce qui dépend du système, avec les mêmes fonctions des deux côtés.
+#[cfg_attr(windows, path = "windows/mod.rs")]
+#[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
+pub mod platform;
 
 use api::{Command, State};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
-#[cfg(target_os = "linux")]
 use self::core::Msg;
-#[cfg(not(target_os = "linux"))]
-pub enum Msg {
-    User(Command),
-}
 
 /// Poignée légère : on peut la cloner et l'appeler depuis le fil de la fenêtre, elle ne bloque jamais.
 #[derive(Clone)]
@@ -35,7 +31,6 @@ pub struct Engine {
 
 impl Engine {
     /// Lance le moteur. `on_change` est appelé, depuis un autre fil, quand il y a du nouveau à afficher.
-    #[cfg(target_os = "linux")]
     pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
         self::core::start(on_change)
     }

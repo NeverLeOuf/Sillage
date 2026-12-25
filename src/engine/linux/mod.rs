@@ -1,6 +1,74 @@
-pub mod check;
+//! Linux : portail du bureau, PipeWire et VA-API.
+
+pub mod aac;
 pub mod desktop;
-pub mod portal;
+mod portal;
 pub mod remote;
 pub mod sound;
 pub mod video;
+
+use super::api::{Choice, SourceKind, Thumbnail};
+use super::core::SavedSource;
+use portal::Portal;
+pub use portal::clip_shortcut;
+
+type Res<T> = Result<T, String>;
+
+/// Réglages du programme à faire avant tout le reste.
+pub fn prepare() {}
+
+/// Laisse l'utilisateur choisir dans la fenêtre du bureau.
+pub fn choose(kind: SourceKind) -> Res<(SavedSource, Option<Thumbnail>)> {
+    let p = Portal::open(kind, None)?;
+    Ok((SavedSource { kind, token: p.token.clone() }, video::thumbnail(&p)))
+}
+
+/// Wayland ne donne pas la liste des fenêtres aux applications : [`choose`] ouvre celle du bureau.
+pub fn choices(_: SourceKind) -> Option<Vec<Choice>> {
+    None
+}
+
+pub fn take(_: u64) -> Res<(SavedSource, Option<Thumbnail>)> {
+    Err("choisissez la fenêtre dans la liste du bureau".into())
+}
+
+/// Lance la capture. Le jeton de `saved` ne sert qu'une fois : il change à chaque appel.
+pub fn open(saved: &mut SavedSource, fps: u32, mut note: impl FnMut(String), failed: impl Fn(String) + Clone + Send + 'static) -> Res<video::Capture> {
+    video::init()?;
+    let gpu = video::Gpu::find()?;
+    let mut attempt = |direct| {
+        let p = Portal::open(saved.kind, saved.token.as_deref())?;
+        saved.token = p.token.clone();
+        video::Capture::start(p, &gpu, fps, direct, failed.clone())
+    };
+    match attempt(true) {
+        Err(e) if !e.contains("choisi") => {
+            note(format!("image non partagée par la carte graphique ({e}), essai par le processeur"));
+            attempt(false)
+        }
+        r => r,
+    }
+}
+
+/// Temps de processeur déjà utilisé par le programme, en secondes.
+pub fn cpu_seconds() -> f64 {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let f: Vec<f64> = s.rsplit(')').next().unwrap_or("").split_whitespace().map(|x| x.parse().unwrap_or(0.0)).collect();
+    (f.get(11).unwrap_or(&0.0) + f.get(12).unwrap_or(&0.0)) / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64
+}
+
+/// Ce qu'il faut savoir du PC pour comprendre un échec.
+pub fn describe(mut line: impl FnMut(String)) {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default().trim().to_string();
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "?".into());
+    let os = read("/etc/os-release");
+    let name = os.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("?").trim_matches('"').to_string();
+    line(format!("{name}, noyau {}", read("/proc/sys/kernel/osrelease")));
+    line(format!("Bureau {} ({})", env("XDG_CURRENT_DESKTOP"), env("XDG_SESSION_TYPE")));
+    if let Ok(p) = std::process::Command::new("pacman").args(["-Q", "mesa", "libva", "pipewire", "xdg-desktop-portal"]).output() {
+        line(String::from_utf8_lossy(&p.stdout).trim().replace('\n', ", "));
+    }
+    if let Ok(g) = video::Gpu::find() {
+        line(format!("Carte AMD, {}", g.node));
+    }
+}

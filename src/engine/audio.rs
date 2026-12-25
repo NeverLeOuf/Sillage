@@ -4,8 +4,12 @@
 //! échantillon, ce qui garde le son calé sur l'image même si une source s'arrête ou dérive.
 
 use super::api::{AudioTrack, Track};
+use super::platform::aac::Aac;
 use std::collections::VecDeque;
 use std::sync::Arc;
+
+/// Reçoit la piste, la date du premier échantillon et des échantillons stéréo entrelacés.
+pub type Sink = Arc<dyn Fn(Track, i64, &[f32]) + Send + Sync>;
 
 pub const RATE: i64 = 48_000;
 pub const BLOCK: usize = 1024;
@@ -137,40 +141,6 @@ fn limit(v: f32) -> f32 {
 
 pub fn to_i16(b: &[[f32; 2]; BLOCK]) -> Vec<i16> {
     b.iter().flatten().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect()
-}
-
-/// Encodeur AAC-LC stéréo.
-#[cfg(target_os = "linux")]
-pub struct Aac {
-    enc: fdk_aac::enc::Encoder,
-    /// AudioSpecificConfig, à mettre dans le MP4 et le flux RTMP.
-    pub config: Vec<u8>,
-    /// Retard propre à l'encodeur, en échantillons.
-    pub delay: i64,
-}
-
-#[cfg(target_os = "linux")]
-impl Aac {
-    pub fn new(bits_per_second: u32) -> Result<Aac, String> {
-        use fdk_aac::enc::*;
-        let enc = Encoder::new(EncoderParams {
-            bit_rate: BitRate::Cbr(bits_per_second),
-            sample_rate: RATE as u32,
-            transport: Transport::Raw,
-            channels: ChannelMode::Stereo,
-            audio_object_type: AudioObjectType::Mpeg4LowComplexity,
-        })
-        .map_err(|e| format!("encodeur son : {e}"))?;
-        let i = enc.info().map_err(|e| format!("encodeur son : {e}"))?;
-        Ok(Aac { config: i.confBuf[..i.confSize as usize].to_vec(), delay: i.nDelay as i64, enc })
-    }
-
-    pub fn encode(&mut self, pcm: &[i16]) -> Option<Vec<u8>> {
-        let mut out = vec![0; 2048];
-        let n = self.enc.encode(pcm, &mut out).ok()?.output_size;
-        out.truncate(n);
-        (n > 0).then_some(out)
-    }
 }
 
 /// Encode les pistes demandées et date chaque bloc.

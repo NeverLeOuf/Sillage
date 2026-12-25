@@ -1,25 +1,10 @@
-//! Sillage : enregistre un jeu avec la puce vidéo AMD et mesure ce que ça coûte en FPS.
-//! Windows : app.rs, capture.rs, amf.rs. Linux : linux.rs. Le moteur est dans engine/.
-#![cfg_attr(not(windows), allow(dead_code))]
+//! Sillage : enregistre, garde des clips et streame un jeu avec la puce vidéo AMD.
+//! Tout le travail est dans engine/ ; cli.rs sert aux essais et aux raccourcis.
 
-mod bench;
 mod bits;
-mod common;
+mod cli;
 mod engine;
 mod mp4;
-
-#[cfg(windows)]
-mod amf;
-#[cfg(windows)]
-#[allow(warnings)]
-mod amf_sys;
-#[cfg(windows)]
-mod app;
-#[cfg(windows)]
-mod capture;
-
-#[cfg(target_os = "linux")]
-mod linux;
 
 #[cfg(test)]
 mod tests;
@@ -29,7 +14,6 @@ mod tests;
 macro_rules! log {
     ($($a:tt)*) => { $crate::log_line(&format!($($a)*)) };
 }
-
 
 pub fn log_line(s: &str) {
     use std::io::Write;
@@ -42,7 +26,8 @@ pub fn log_line(s: &str) {
     }
 }
 
-/// Dossier du programme ; une AppImage ne peut pas écrire à côté d'elle-même.
+/// Dossier des réglages : une AppImage ne peut pas écrire à côté d'elle-même, et sous Windows ce
+/// dossier n'est lisible que par l'utilisateur.
 pub fn home() -> std::path::PathBuf {
     #[cfg(target_os = "linux")]
     if std::env::var_os("APPIMAGE").is_some() {
@@ -53,12 +38,15 @@ pub fn home() -> std::path::PathBuf {
             return d;
         }
     }
+    #[cfg(windows)]
+    if let Some(d) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Sillage")) {
+        if std::fs::create_dir_all(&d).is_ok() {
+            return d;
+        }
+    }
     std::env::current_exe().ok().and_then(|p| p.parent().map(Into::into)).unwrap_or_default()
 }
 
 fn main() {
-    #[cfg(windows)]
-    app::main();
-    #[cfg(target_os = "linux")]
-    linux::main();
+    cli::main();
 }

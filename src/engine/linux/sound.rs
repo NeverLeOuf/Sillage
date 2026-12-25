@@ -3,6 +3,7 @@
 //! Rien n'est modifié dans les réglages du bureau : les liens s'ajoutent, puis disparaissent avec nous.
 
 use crate::engine::api::Track;
+use crate::engine::audio::Sink;
 use pipewire as pw;
 use pw::spa::param::audio::{AudioFormat, AudioInfoRaw};
 use pw::spa::pod::{serialize::PodSerializer, Object, Pod, Value};
@@ -10,10 +11,6 @@ use pw::types::ObjectType;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
-
-/// Reçoit la piste, la date du premier échantillon et des échantillons stéréo entrelacés.
-pub type Sink = Arc<dyn Fn(Track, i64, &[f32]) + Send + Sync>;
 
 /// Applications vocales, reconnues à leur nom.
 const VOICE: [&str; 12] = [

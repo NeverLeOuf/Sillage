@@ -24,7 +24,10 @@ static AMF_RESULT AMF_STD_CALL bQI(AMFBuffer* p, const AMFGuid* g, void** r) {
 static AMFBufferVtbl BV = { .Release = bRel, .GetSize = bSize, .GetNative = bNat, .QueryInterface = bQI };
 static amf_long AMF_STD_CALL sRel(AMFSurface* p) { return rel(p); }
 static void AMF_STD_CALL sPts(AMFSurface* p, amf_pts t) { (void)p; if (t != (amf_pts)queued * 10000000 / 60) abort(); }
-static AMFSurfaceVtbl SV = { .Release = sRel, .SetPts = sPts };
+static AMF_RESULT AMF_STD_CALL sSet(AMFSurface* p, const wchar_t* n, AMFVariantStruct v) {
+  (void)p; for (int i = 0; KNOWN[i]; i++) if (!wcscmp(KNOWN[i], n)) return v.type == AMF_VARIANT_INT64 ? AMF_OK : AMF_INVALID_DATA_TYPE;
+  unknown++; wprintf(L"inconnu: %ls\n", n); return AMF_NOT_FOUND; }
+static AMFSurfaceVtbl SV = { .Release = sRel, .SetPts = sPts, .SetProperty = sSet };
 static AMF_RESULT AMF_STD_CALL cSet(AMFComponent* c, const wchar_t* n, AMFVariantStruct v) {
   (void)c; props++;
   for (int i = 0; KNOWN[i]; i++) if (!wcscmp(KNOWN[i], n)) {

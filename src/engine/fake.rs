@@ -73,6 +73,7 @@ fn apply(s: &mut State, c: Command) {
         Command::SetAudio(t, a) => s.settings.audio[t as usize] = a,
         Command::DismissAlert => s.alert = None,
         Command::Check => s.check = Some(Check { running: false, lines: vec!["6 essais réussis sur 6".into()] }),
+        Command::Choose(_) => s.choices = None,
         Command::Quit => {}
     }
 }

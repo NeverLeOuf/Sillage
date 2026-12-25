@@ -1,23 +1,26 @@
-//! Ligne de commande sous Linux : essais, et ordres à l'app déjà ouverte.
+//! Ligne de commande : essais, et ordres à l'app déjà ouverte.
 
 use crate::bits::Codec;
-use crate::engine::linux::{check, remote};
+use crate::engine::core::SavedSource;
+use crate::engine::platform::{prepare, remote, sound};
+use crate::engine::check;
 use crate::engine::{api::*, Engine};
 use std::time::Duration;
 
 pub fn main() {
+    prepare();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("son") => sound_test(),
         Some("moteur") => engine_script(args.into_iter().skip(1)),
         Some("test") => {
-            if let Err(e) = check::run(SourceKind::Screen, None, |l| println!("{l}")) {
+            if let Err(e) = check::run(&mut SavedSource { kind: SourceKind::Screen, token: None }, |l| println!("{l}")) {
                 println!("ÉCHEC : {e}");
             }
         }
         Some("essai") => {
             println!("1/2. Choisissez l'écran du jeu dans la fenêtre du bureau. Durée : 40 secondes.\n");
-            if let Err(e) = check::run(SourceKind::Screen, None, |l| println!("{l}")) {
+            if let Err(e) = check::run(&mut SavedSource { kind: SourceKind::Screen, token: None }, |l| println!("{l}")) {
                 println!("ÉCHEC : {e}");
             }
             println!("\n2/2. Choisissez maintenant la fenêtre d'un jeu ou d'une vidéo avec du son. Parlez un peu : 12 secondes.\n");
@@ -34,10 +37,9 @@ pub fn main() {
 
 /// Essai : écoute 5 secondes et affiche le niveau de chaque piste.
 fn sound_test() {
-    use crate::engine::linux::sound::Sound;
     let peaks = std::sync::Arc::new(std::sync::Mutex::new([(0f32, 0usize); 3]));
     let p = peaks.clone();
-    let s = Sound::start(
+    let s = sound::Sound::start(
         std::sync::Arc::new(move |t, _, pcm: &[f32]| {
             let mut p = p.lock().unwrap();
             let e = &mut p[t as usize];
@@ -53,7 +55,7 @@ fn sound_test() {
 /// Pilote le moteur depuis le terminal, pour les essais :
 /// `sillage moteur ecran enregistrer 5 clip arreter`. Un nombre fait attendre, en secondes.
 fn engine_script(words: impl Iterator<Item = String>) {
-        let e = Engine::start(|| {});
+    let e = Engine::start(|| {});
     let ready = || {
         std::thread::sleep(Duration::from_millis(150));
         while e.state().busy {
@@ -67,6 +69,12 @@ fn engine_script(words: impl Iterator<Item = String>) {
             "fenetre" => Command::ChooseSource(SourceKind::Window),
             "enregistrer" => Command::StartRecording,
             "arreter" => Command::StopRecording,
+            w if w.starts_with("choix=") => {
+                // Première fenêtre ou premier écran dont le nom contient ce mot.
+                let list = e.state().choices.unwrap_or_default();
+                list.iter().for_each(|c| println!("  {} ({})", c.title, c.app));
+                Command::Choose(list.iter().find(|c| format!("{} {}", c.title, c.app).contains(&w[6..])).map(|c| c.id))
+            }
             "clips" => Command::SetReplay(true),
             "sans-clips" => Command::SetReplay(false),
             "clip" => Command::SaveClip(None),

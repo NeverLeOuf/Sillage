@@ -1,8 +1,8 @@
 //! Encodage par la puce vidéo AMD, en appelant directement AMF (fourni avec le pilote).
 
-use crate::amf_sys::*;
+use super::amf_sys::*;
 use crate::bits::{headers_from_extradata, Codec};
-use crate::common::Quality;
+use crate::engine::video::{EncoderSpec, Rate};
 use crate::log;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -42,18 +42,10 @@ fn check(what: &str, r: AMF_RESULT::Type) -> Res<()> {
     Err(format!("{what} : erreur AMF {r}{hint}"))
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Settings {
-    pub codec: Codec,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub quality: Quality,
-}
-
 pub struct Encoder {
     ctx: *mut AMFContext,
     comp: *mut AMFComponent,
+    codec: Codec,
     pub headers: Vec<Vec<u8>>,
 }
 
@@ -94,11 +86,11 @@ unsafe fn factory() -> Res<*mut AMFFactory> {
 
 impl Encoder {
     /// `device` : pointeur ID3D11Device de la carte qui affiche le jeu.
-    pub unsafe fn new(device: *mut c_void, s: &Settings) -> Res<Encoder> {
+    pub unsafe fn new(device: *mut c_void, s: &EncoderSpec, width: u32, height: u32) -> Res<Encoder> {
         let f = factory()?;
         let mut ctx = null_mut();
         check("CreateContext", call!(f, CreateContext, &mut ctx))?;
-        let mut enc = Encoder { ctx, comp: null_mut(), headers: vec![] };
+        let mut enc = Encoder { ctx, comp: null_mut(), codec: s.codec, headers: vec![] };
         check("InitDX11", call!(ctx, InitDX11, device, AMF_DX_VERSION::AMF_DX11_1))?;
         let id = wide(match s.codec {
             Codec::H264 => "AMFVideoEncoderVCE_AVC",
@@ -106,10 +98,10 @@ impl Encoder {
             Codec::Av1 => "AMFVideoEncoderHW_AV1",
         });
         check("Création de l'encodeur", call!(f, CreateComponent, ctx, id.as_ptr(), &mut enc.comp))?;
-        enc.configure(s)?;
+        enc.configure(s, width, height)?;
         check(
             "Démarrage de l'encodeur",
-            call!(enc.comp, Init, AMF_SURFACE_FORMAT::AMF_SURFACE_NV12, s.width as i32, s.height as i32),
+            call!(enc.comp, Init, AMF_SURFACE_FORMAT::AMF_SURFACE_NV12, width as i32, height as i32),
         )?;
         enc.headers = enc.extradata(s.codec);
         Ok(enc)
@@ -127,13 +119,17 @@ impl Encoder {
         }
     }
 
-    unsafe fn configure(&self, s: &Settings) -> Res<()> {
-        let (qp, gop) = (s.quality.qp(), s.fps as i64 * 2);
-        let quality_first = s.quality != Quality::Low;
+    unsafe fn configure(&self, s: &EncoderSpec, width: u32, height: u32) -> Res<()> {
+        let gop = s.fps as i64 * 2;
+        let (qp, bits) = match s.rate {
+            Rate::Quality(q) => (q as i64, None),
+            Rate::Constant(k) => (0, Some(k as i64 * 1000)),
+        };
+        let quality_first = bits.is_some() || qp < 30;
         let size = AMFVariantStruct {
             type_: AMF_VARIANT_TYPE::AMF_VARIANT_SIZE,
             __bindgen_anon_1: AMFVariantStruct__bindgen_ty_1 {
-                sizeValue: AMFSize { width: s.width as i32, height: s.height as i32 },
+                sizeValue: AMFSize { width: width as i32, height: height as i32 },
             },
         };
         let rate = AMFVariantStruct {
@@ -149,9 +145,14 @@ impl Encoder {
                 self.set("FrameRate", rate)?;
                 self.set("Profile", int(100))?;
                 self.set("QualityPreset", int(if quality_first { 2 } else { 1 }))?;
-                self.set("RateControlMethod", int(0))?;
-                self.set("QPI", int(qp))?;
-                self.set("QPP", int(qp))?;
+                match bits {
+                    None => {
+                        self.set("RateControlMethod", int(0))?;
+                        self.set("QPI", int(qp))?;
+                        self.set("QPP", int(qp))?;
+                    }
+                    Some(b) => self.constant("", 1, b)?,
+                }
                 self.set("IDRPeriod", int(gop))?;
                 self.try_int("BPicturesPattern", 0);
                 self.try_bool("EnablePreAnalysis", false);
@@ -163,9 +164,14 @@ impl Encoder {
                 self.set("HevcFrameSize", size)?;
                 self.set("HevcFrameRate", rate)?;
                 self.set("HevcQualityPreset", int(if quality_first { 0 } else { 10 }))?;
-                self.set("HevcRateControlMethod", int(0))?;
-                self.set("HevcQP_I", int(qp))?;
-                self.set("HevcQP_P", int(qp))?;
+                match bits {
+                    None => {
+                        self.set("HevcRateControlMethod", int(0))?;
+                        self.set("HevcQP_I", int(qp))?;
+                        self.set("HevcQP_P", int(qp))?;
+                    }
+                    Some(b) => self.constant("Hevc", 3, b)?,
+                }
                 self.set("HevcGOPSize", int(gop))?;
                 self.try_int("HevcGOPSPerIDR", 1);
                 self.try_bool("HevcEnablePreAnalysis", false);
@@ -174,7 +180,7 @@ impl Encoder {
             }
             Codec::Av1 => {
                 self.set("Av1Usage", int(0))?;
-                let align = match (s.width, s.height) {
+                let align = match (width, height) {
                     (w, h) if w % 64 == 0 && h % 16 == 0 => 1,
                     (1920, 1080) => 2, // codé en 1082 lignes, voir mp4.rs
                     _ => 3,
@@ -183,16 +189,30 @@ impl Encoder {
                 self.set("Av1FrameSize", size)?;
                 self.set("Av1FrameRate", rate)?;
                 self.set("Av1QualityPreset", int(if quality_first { 30 } else { 100 }))?;
-                self.set("Av1RateControlMethod", int(0))?;
-                // L'échelle AV1 va jusqu'à 255 au lieu de 51.
-                self.set("Av1QIndex_Intra", int(qp * 4))?;
-                self.set("Av1QIndex_Inter", int(qp * 4))?;
+                match bits {
+                    None => {
+                        self.set("Av1RateControlMethod", int(0))?;
+                        // L'échelle AV1 va jusqu'à 255 au lieu de 51.
+                        self.set("Av1QIndex_Intra", int(qp * 4))?;
+                        self.set("Av1QIndex_Inter", int(qp * 4))?;
+                    }
+                    Some(b) => self.constant("Av1", 3, b)?,
+                }
                 self.set("Av1GOPSize", int(gop))?;
                 self.try_bool("Av1EnablePreAnalysis", false);
                 self.color("Av1InputColor", "Av1OutputColor");
                 self.try_int("Av1QueryTimeout", 50);
             }
         }
+        Ok(())
+    }
+
+    /// Débit constant pour le stream, avec une seconde de réserve : les serveurs n'aiment pas les pics.
+    unsafe fn constant(&self, prefix: &str, method: i64, bits: i64) -> Res<()> {
+        self.set(&format!("{prefix}RateControlMethod"), int(method))?;
+        self.set(&format!("{prefix}TargetBitrate"), int(bits))?;
+        self.try_int(&format!("{prefix}PeakBitrate"), bits);
+        self.try_int(&format!("{prefix}VBVBufferSize"), bits);
         Ok(())
     }
 
@@ -236,14 +256,23 @@ impl Encoder {
         headers_from_extradata(codec, &take(buf))
     }
 
-    /// Envoie une image NV12. `false` : l'encodeur est plein, réessayer plus tard.
-    pub unsafe fn submit(&self, texture: *mut c_void, pts: i64) -> Res<bool> {
+    /// Envoie une image NV12, à encoder seule si `key`. `false` : l'encodeur est plein, réessayer plus tard.
+    pub unsafe fn submit(&self, texture: *mut c_void, pts: i64, key: bool) -> Res<bool> {
         let mut surf = null_mut();
         check(
             "CreateSurfaceFromDX11Native",
             call!(self.ctx, CreateSurfaceFromDX11Native, texture, &mut surf, null_mut()),
         )?;
         call!(surf, SetPts, pts);
+        if key {
+            let (name, v) = match self.codec {
+                Codec::H264 => ("ForcePictureType", 2),
+                Codec::Hevc => ("HevcForcePictureType", 2),
+                Codec::Av1 => ("Av1ForceFrameType", 1),
+            };
+            // Sans ce réglage, l'image clé suivante arrive au plus tard deux secondes après.
+            call!(surf, SetProperty, wide(name).as_ptr(), int(v));
+        }
         let r = call!(self.comp, SubmitInput, surf as *mut AMFData);
         call!(surf, Release);
         match r {

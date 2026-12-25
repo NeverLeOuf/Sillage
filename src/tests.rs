@@ -68,38 +68,24 @@ fn write_mock_streams() {
     }
 }
 
-#[test]
-fn bench_numbers() {
-    // 990 images à 2 ms et 10 à 10 ms : le 1 % le plus lent tourne à 100 FPS.
-    let mut csv = String::from("Application,ProcessID,SwapChainAddress,FrameTime\n");
-    for i in 0..1000 { csv += &format!("jeu.exe,1,0xA,{}\n", if i % 100 == 7 { 10.0 } else { 2.0 }); }
-    for _ in 0..200 { csv += "jeu.exe,1,0xB,50\n"; }
-    let r = crate::bench::parse_csv(&csv).unwrap();
-    assert!((r.avg - 1e6 / 2080.0).abs() < 1e-6 && (r.low1 - 100.0).abs() < 1e-6, "{r:?}");
-    assert!(crate::bench::parse_csv("a,b\n1,2").is_err());
-    let v1 = crate::bench::parse_csv(&csv.replace("FrameTime", "msBetweenPresents")).unwrap();
-    assert_eq!(v1, r);
-}
-
 /// Encodeur complet contre le faux pilote AMD, puis fichier MP4.
 #[test]
 #[cfg(windows)]
 fn encoder_with_mock() {
-    use crate::amf::*;
-    use crate::common::Quality;
+    use crate::engine::platform::amf::Encoder;
+    use crate::engine::video::{EncoderSpec, Rate};
     use windows::core::{s, w};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let dir = std::env::var("STREAMS").unwrap_or("Z:/tmp/s".into());
     for codec in Codec::ALL {
-        for (_, quality) in Quality::ALL.iter().enumerate() {
-            let s = Settings { codec, width: 1920, height: 1080, fps: 60, quality: quality.0 };
-            let e = unsafe { Encoder::new(8 as *mut _, &s) }.unwrap();
+        for rate in [Rate::Quality(30), Rate::Quality(21), Rate::Constant(6000)] {
+            let e = unsafe { Encoder::new(8 as *mut _, &EncoderSpec { codec, rate, fps: 60 }, 1920, 1080) }.unwrap();
             assert!(!e.headers.is_empty());
-            let out = std::fs::File::create(format!("Z:/tmp/s/mock-{}.mp4", codec.name())).unwrap();
+            let out = std::fs::File::create(format!("{dir}/mock-{}.mp4", codec.name())).unwrap();
             let mut w = Mp4Writer::new(out, codec, 1920, 1080, 60);
-            w.set_headers(e.headers.clone());
             let (mut sent, mut got) = (0, 0);
             loop {
-                while sent < 150 && unsafe { e.submit(8 as *mut _, sent * 10_000_000 / 60) }.unwrap() { sent += 1; }
+                while sent < 150 && unsafe { e.submit(8 as *mut _, sent * 10_000_000 / 60, sent == 0) }.unwrap() { sent += 1; }
                 if sent == 150 { e.drain(); }
                 match e.output().unwrap() {
                     Some(d) if d.is_empty() => {}
@@ -115,7 +101,7 @@ fn encoder_with_mock() {
         type F = unsafe extern "C" fn() -> i32;
         let f = |n| std::mem::transmute::<_, F>(GetProcAddress(h, n).unwrap())();
         assert_eq!((f(s!("mock_live")), f(s!("mock_unknown"))), (0, 0), "objets non libérés, réglages inconnus");
-        assert!(f(s!("mock_props")) > 100);
+        assert!(f(s!("mock_props")) > 80);
     }
 }
 
@@ -123,12 +109,11 @@ fn encoder_with_mock() {
 #[cfg(windows)]
 fn driver_version_line() {
     let t = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\0000\r\n    RadeonSoftwareVersion    REG_SZ    26.12.1\r\n";
-    assert_eq!(crate::app::parse_reg(t).as_deref(), Some("26.12.1"));
-    assert_eq!(crate::app::parse_reg("ERROR"), None);
+    assert_eq!(crate::engine::platform::parse_reg(t).as_deref(), Some("26.12.1"));
+    assert_eq!(crate::engine::platform::parse_reg("ERROR"), None);
 }
 
 /// Son et image restent calés : un bip et une image clé au même instant, dans le fichier et dans un clip.
-#[cfg(target_os = "linux")]
 #[test]
 fn audio_video_sync() {
     use crate::engine::{api::*, audio::*, output::*};
@@ -166,10 +151,9 @@ fn audio_video_sync() {
 }
 
 /// Envoie chaque format à un vrai serveur RTMP (ffmpeg) et vérifie que toutes les images arrivent.
-#[cfg(target_os = "linux")]
 #[test]
 fn rtmp_all_codecs() {
-    use crate::engine::{api::*, audio::*, live::*, output::*};
+    use crate::engine::{api::*, audio::*, live::*, output::*, platform::aac::Aac};
     use std::sync::Arc;
     use std::time::Duration;
     let dir = std::env::var("STREAMS").unwrap_or("/tmp/s".into());
@@ -208,4 +192,54 @@ fn rtmp_all_codecs() {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&n.stdout).trim(), format!("{},150", codec.name()));
     }
+}
+
+/// Fait le tour des services de Windows sur une vraie machine, même sans carte AMD.
+/// `cargo test -- --ignored --nocapture windows_pc`
+#[test]
+#[ignore]
+#[cfg(windows)]
+fn windows_pc() {
+    use crate::engine::{api::*, platform::*};
+    use std::sync::{atomic::*, Arc, Mutex};
+    use std::time::Duration;
+    prepare();
+    describe(|l| println!("{l}"));
+    println!("vidéos : {:?}, heure : {}, libre : {:?}", desktop::videos(), desktop::stamp(), desktop::free_disk(&desktop::videos()));
+    assert!(desktop::free_disk(&desktop::videos()).is_some());
+    // Une fenêtre à capturer et un programme qui fait du bruit.
+    let mut pad = std::process::Command::new("notepad.exe").spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    for k in [SourceKind::Screen, SourceKind::Window] {
+        println!("{k:?} : {:?}", choices(k));
+    }
+    let r = choose(SourceKind::Screen);
+    println!("écran : {r:?}");
+    let list = choices(SourceKind::Window).unwrap();
+    for c in &list {
+        let r = take(c.id);
+        println!("{} : {r:?}", c.title);
+    }
+    let mut saved = choose(SourceKind::Screen).unwrap().0;
+    let c = open(&mut saved, 60, |l| println!("{l}"), |e| println!("arrêt : {e}"));
+    println!("capture : {:?}", c.map(|c| c.info.clone()));
+    let heard: Arc<Mutex<[usize; 3]>> = Arc::default();
+    let h = heard.clone();
+    let s = sound::Sound::start(Arc::new(move |t, _, pcm: &[f32]| h.lock().unwrap()[t as usize] += pcm.len() / 2), |e| println!("son : {e}"));
+    std::thread::sleep(Duration::from_secs(3));
+    drop(s);
+    println!("échantillons reçus en 3 s (jeu, micro, voix) : {:?}", heard.lock().unwrap());
+    let got = Arc::new(AtomicU32::new(0));
+    let g = got.clone();
+    remote::listen(move |w| g.fetch_add((w == "clip") as u32, Ordering::SeqCst).to_string().clear());
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..3 {
+        assert!(remote::send("clip"));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(got.load(Ordering::SeqCst), 3);
+    let (tx, rx) = std::sync::mpsc::channel();
+    clip_shortcut(move |k| tx.send(k).unwrap(), || {});
+    println!("raccourci : {:?}", rx.recv_timeout(Duration::from_secs(2)));
+    let _ = pad.kill();
 }

@@ -11,8 +11,11 @@ use std::time::Instant;
 
 #[derive(Clone, Debug)]
 pub enum Command {
-    /// Ouvre le choix du système (sous Wayland, seul le bureau connaît la liste des fenêtres).
+    /// Linux : ouvre le choix du bureau, qui seul connaît la liste des fenêtres.
+    /// Windows : remplit `State::choices`, que l'interface propose elle-même (sauf s'il n'y a qu'un écran).
     ChooseSource(SourceKind),
+    /// Retient une entrée de `State::choices`. `None` : referme la liste.
+    Choose(Option<u64>),
     /// Enregistre les réglages. Ceux de l'image s'appliquent au prochain démarrage.
     SetSettings(Settings),
     StartRecording,
@@ -118,6 +121,8 @@ pub struct State {
     pub settings: Settings,
     /// Source retenue. `None` : rien de choisi, il faut montrer le choix en premier.
     pub source: Option<Source>,
+    /// Fenêtres ou écrans à proposer (Windows seulement). `None` : rien à demander.
+    pub choices: Option<Vec<Choice>>,
     /// La capture démarre ou attend la réponse du bureau.
     pub busy: bool,
     pub recording: Option<Recording>,
@@ -153,6 +158,14 @@ pub struct Source {
     pub direct: Option<bool>,
     /// Image fixe pour l'interface, prise au début de la capture.
     pub thumbnail: Option<Arc<Thumbnail>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub id: u64,
+    pub title: String,
+    /// Nom du programme, par exemple « cs2.exe ». Vide pour un écran.
+    pub app: String,
 }
 
 /// Pixels RGBA, ligne par ligne, sans espace.

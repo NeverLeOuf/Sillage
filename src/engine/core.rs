@@ -5,8 +5,10 @@
 use super::api::*;
 use super::audio::{Block, Mixer, Tracks};
 use super::live::Live;
-use super::linux::{check, desktop, portal, remote, sound, video};
+use super::check;
 use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
+use super::platform::{self, desktop, remote, sound};
+use super::video::{EncoderSpec, Rate};
 use super::Engine;
 use crate::bits::Codec;
 use serde::{Deserialize, Serialize};
@@ -30,13 +32,14 @@ pub enum Msg {
     Shortcut(Option<String>),
     /// Ordre venu d'un autre lancement de Sillage.
     Remote(String),
-    Checked(Res<Option<String>>),
+    Checked(SavedSource, Res<()>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedSource {
-    kind: SourceKind,
-    token: Option<String>,
+    pub kind: SourceKind,
+    /// Permet de retrouver la même source sans redemander. Son contenu dépend du système.
+    pub token: Option<String>,
 }
 
 /// Distribue les paquets encodés. Appelé par les fils de capture, jamais par l'interface.
@@ -85,9 +88,9 @@ impl Hub {
 }
 
 struct Session {
-    capture: video::Capture,
-    local: Option<video::Branch>,
-    live: Option<video::Branch>,
+    capture: platform::video::Capture,
+    local: Option<platform::video::Branch>,
+    live: Option<platform::video::Branch>,
     format: Format,
     mixer: Arc<Mutex<Mixer>>,
     stop: Arc<AtomicBool>,
@@ -120,7 +123,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let state = Arc::new(Mutex::new(State { settings, source: shown, ..Default::default() }));
     let (tx, rx) = mpsc::channel();
     let (a, b) = (tx.clone(), tx.clone());
-    portal::clip_shortcut(
+    platform::clip_shortcut(
         move |key| {
             let _ = a.send(Msg::Shortcut(key));
         },
@@ -166,12 +169,16 @@ fn load<T: for<'a> Deserialize<'a>>(name: &str) -> Option<T> {
 /// Lisible par l'utilisateur seul : ces fichiers contiennent la clé de stream et le jeton de partage.
 fn save(name: &str, v: &impl Serialize) -> Res<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = crate::home().join(name);
     let part = path.with_extension("part");
     let text = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
     let write = || {
-        std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&part)?.write_all(text.as_bytes())?;
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).write(true).truncate(true);
+        // Sous Windows, le dossier de l'utilisateur est déjà privé.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(&part)?.write_all(text.as_bytes())?;
         std::fs::rename(&part, &path)
     };
     write().map_err(|e| format!("réglages non enregistrés : {e}"))
@@ -235,20 +242,18 @@ impl Core {
                     }
                 }
             }
-            Msg::Checked(r) => {
+            Msg::Checked(saved, r) => {
                 self.edit(|s| {
                     s.busy = false;
                     if let Some(c) = &mut s.check {
                         c.running = false;
                     }
                 });
-                r.and_then(|token| {
-                    if let Some(s) = &mut self.source {
-                        s.token = token;
-                        return save("source.json", s);
-                    }
-                    Ok(())
-                })
+                if let Some(s) = &mut self.source {
+                    *s = saved;
+                    let _ = save("source.json", s);
+                }
+                r
             }
         };
         if let Err(e) = r {
@@ -262,13 +267,21 @@ impl Core {
                 if self.session.is_some() {
                     return Err("arrêtez d'abord l'enregistrement, les clips et le stream pour changer de source".into());
                 }
-                self.edit(|s| s.busy = true);
-                let tx = self.tx.clone();
-                // Le bureau attend l'utilisateur : le moteur, lui, doit rester disponible.
-                std::thread::spawn(move || {
-                    let r = portal::Portal::open(kind, None).map(|p| (SavedSource { kind, token: p.token.clone() }, video::thumbnail(&p)));
-                    let _ = tx.send(Msg::Chosen(r));
-                });
+                if let Some(list) = platform::choices(kind) {
+                    self.edit(|s| s.choices = Some(list));
+                    return Ok(());
+                }
+                self.choose(move || platform::choose(kind));
+                Ok(())
+            }
+            Command::Choose(id) => {
+                self.edit(|s| s.choices = None);
+                if let Some(id) = id {
+                    if self.session.is_some() {
+                        return Err("arrêtez d'abord l'enregistrement, les clips et le stream pour changer de source".into());
+                    }
+                    self.choose(move || platform::take(id));
+                }
                 Ok(())
             }
             Command::SetSettings(mut n) => {
@@ -330,21 +343,30 @@ impl Core {
         }
     }
 
+    /// Le bureau peut attendre l'utilisateur : le moteur, lui, doit rester disponible.
+    fn choose(&self, f: impl FnOnce() -> Res<(SavedSource, Option<Thumbnail>)> + Send + 'static) {
+        self.edit(|s| s.busy = true);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Chosen(f()));
+        });
+    }
+
     fn check(&mut self) -> Res<()> {
         if self.session.is_some() {
             return Err("arrêtez d'abord l'enregistrement, les clips et le stream".into());
         }
-        let (kind, token) = self.source.as_ref().map_or((SourceKind::Screen, None), |s| (s.kind, s.token.clone()));
+        let mut source = self.source.clone().unwrap_or(SavedSource { kind: SourceKind::Screen, token: None });
         self.edit(|s| (s.busy, s.check) = (true, Some(Check { running: true, lines: vec![] })));
         let (state, tx) = (self.state.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let r = check::run(kind, token, |l| {
+            let r = check::run(&mut source, |l| {
                 crate::log_line(&l);
                 if let Some(c) = &mut state.lock().unwrap().check {
                     c.lines.push(l);
                 }
             });
-            let _ = tx.send(Msg::Checked(r));
+            let _ = tx.send(Msg::Checked(source, r));
         });
         Ok(())
     }
@@ -371,28 +393,15 @@ impl Core {
     fn open(&mut self) -> Res<Session> {
         let mut saved = self.source.clone().ok_or("choisissez d'abord le jeu ou l'écran à enregistrer")?;
         let set = self.settings();
-        video::init()?;
-        let gpu = video::Gpu::find()?;
         self.number += 1;
-        let n = self.number;
-        let mut attempt = |direct: bool| {
-            let p = portal::Portal::open(saved.kind, saved.token.as_deref())?;
-            // Le jeton ne sert qu'une fois : il faut garder le nouveau.
-            saved.token = p.token.clone();
-            save("source.json", &saved)?;
-            let tx = self.tx.clone();
-            video::Capture::start(p, &gpu, set.fps, direct, move |e| {
-                let _ = tx.send(Msg::CaptureLost(n, e));
-            })
-        };
-        let capture = match attempt(true) {
-            Err(e) if !e.contains("choisi") => {
-                crate::log_line(&format!("image non partagée par la carte graphique ({e}), essai par le processeur"));
-                attempt(false)
-            }
-            r => r,
-        }?;
+        let (n, tx) = (self.number, self.tx.clone());
+        let capture = platform::open(&mut saved, set.fps, |l| crate::log_line(&l), move |e| {
+            let _ = tx.send(Msg::CaptureLost(n, e));
+        });
+        // Même après un échec, le jeton a pu changer.
+        let _ = save("source.json", &saved);
         self.source = Some(saved);
+        let capture = capture?;
         let i = capture.info.clone();
         self.edit(|s| {
             if let Some(src) = &mut s.source {
@@ -439,7 +448,7 @@ impl Core {
         if s.local.is_none() {
             let fps = s.format.fps;
             s.format.codec = set.codec;
-            let spec = video::EncoderSpec { codec: set.codec, rate: video::Rate::Quality(qp(set.quality)), fps };
+            let spec = EncoderSpec { codec: set.codec, rate: Rate::Quality(qp(set.quality)), fps };
             {
                 let mut h = hub.lock().unwrap();
                 (h.last, h.seen) = (None, Some(Instant::now()));
@@ -534,7 +543,7 @@ impl Core {
         let s = self.session()?;
         let format = Format { codec, ..s.format.clone() };
         let live = Arc::new(Live::start(target, format, set.stream_kbps));
-        let spec = video::EncoderSpec { codec, rate: video::Rate::Constant(set.stream_kbps), fps: s.format.fps };
+        let spec = EncoderSpec { codec, rate: Rate::Constant(set.stream_kbps), fps: s.format.fps };
         let out = live.clone();
         s.live = Some(s.capture.add(spec, move |p| out.video(&p))?);
         hub.lock().unwrap().live = Some(live);
