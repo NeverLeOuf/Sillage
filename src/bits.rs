@@ -35,6 +35,8 @@ pub struct Sample {
     pub key: bool,
     /// Jeux de paramètres (SPS, PPS, VPS) ou en-tête de séquence AV1 trouvés dans l'image.
     pub headers: Vec<Vec<u8>>,
+    /// Durée, en nombre d'images. 0 vaut 1 ; plus s'il manque des images après celle-ci.
+    pub frames: u32,
 }
 
 /// Découpe un flux Annex B (00 00 01 ou 00 00 00 01) en unités NAL.

@@ -1,6 +1,6 @@
 /* Imite la capture d'écran de KWin 6.8 : image DMA-BUF avec modificateurs, choix final du
  * modificateur par une deuxième négociation, et limite d'images/s égale à celle de l'écran.
- * Les « DMA-BUF » sont de simples memfd : seul l'échange des formats est testé.
+ * Sans DMA-BUF, il envoie une vraie image animée en mémoire. Les « DMA-BUF » sont de simples memfd : seul l'échange des formats est testé.
  * Usage : faux_kwin <fréquence de l'écran en Hz> <modificateur>...   (affiche le numéro du nœud) */
 #define _GNU_SOURCE
 #include <pipewire/pipewire.h>
@@ -8,6 +8,7 @@
 #include <spa/param/buffers-types.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -100,11 +101,24 @@ static void state_changed(void *d, enum pw_stream_state o, enum pw_stream_state 
     if (s == PW_STREAM_STATE_PAUSED && !announced++) { printf("%u\n", pw_stream_get_node_id(stream)); fflush(stdout); }
 }
 
+/* Bandes qui défilent, avec du grain : l'encodeur a du vrai travail. */
+static void draw(int fd)
+{
+    static uint32_t n, line[W];
+    uint32_t *p = mmap(NULL, W * H * 4, PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) return;
+    n++;
+    for (int x = 0; x < W; x++) line[x] = 0xFF000000 | ((x + n * 8) & 255) << 16 | (n * 3 & 255) << 8 | ((x * 2654435761u + n * 97) >> 28) * 6;
+    for (int y = 0; y < H; y++) memcpy(p + y * W, line, sizeof line);
+    munmap(p, W * H * 4);
+}
+
 static void frame(void *d, uint64_t n)
 {
     struct pw_buffer *b;
     if (pw_stream_get_state(stream, NULL) != PW_STREAM_STATE_STREAMING || !(b = pw_stream_dequeue_buffer(stream))) return;
     struct spa_data *s = &b->buffer->datas[0];
+    if (s->type == SPA_DATA_MemFd) draw(s->fd);
     s->chunk->offset = 0; s->chunk->size = W * H * 4; s->chunk->stride = W * 4;
     struct spa_meta_header *h = spa_buffer_find_meta_data(b->buffer, SPA_META_Header, sizeof *h);
     if (h) {

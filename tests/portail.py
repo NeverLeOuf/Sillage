@@ -8,6 +8,8 @@ def new_screen():
     # Une source neuve par session, comme le fait un vrai bureau.
     global src, count
     if src: src.kill(); src.wait()
+    if os.environ.get('FAUX_ECRAN'):
+        src = subprocess.Popen(os.environ['FAUX_ECRAN'].split(), stdout=subprocess.PIPE, text=True); return int(src.stdout.readline())
     count += 1; name = f'ecran{count}'
     src = subprocess.Popen(['gst-launch-1.0', '-q', *'videotestsrc is-live=true pattern=ball ! video/x-raw,format=BGRx,width=1280,height=720,framerate=144/1 ! pipewiresink mode=provide'.split(), f'stream-properties=p,media.class=Video/Source,node.name={name}'])
     for _ in range(50):

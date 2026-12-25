@@ -594,6 +594,8 @@ pub fn main() {
             }
             return;
         }
+        Some("son") => return sound_test(),
+        Some("moteur") => return engine_script(std::env::args().skip(2)),
         Some("menu") => {}
         _ => match crate::ui::run() {
             Ok(()) => return,
@@ -628,4 +630,72 @@ pub fn main() {
             log!("ÉCHEC : {e}");
         }
     }
+}
+
+/// Essai : écoute 5 secondes et affiche le niveau de chaque piste.
+fn sound_test() {
+    use crate::engine::linux::sound::Sound;
+    let peaks = std::sync::Arc::new(std::sync::Mutex::new([(0f32, 0usize); 3]));
+    let p = peaks.clone();
+    let s = Sound::start(
+        std::sync::Arc::new(move |t, _, pcm: &[f32]| {
+            let mut p = p.lock().unwrap();
+            let e = &mut p[t as usize];
+            *e = (pcm.iter().fold(e.0, |m, v| m.max(v.abs())), e.1 + pcm.len() / 2);
+        }),
+        |e| println!("{e}"),
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    drop(s);
+    println!("niveau maximal et échantillons reçus (jeu, micro, voix) : {:?}", peaks.lock().unwrap());
+}
+
+/// Pilote le moteur depuis le terminal, pour les essais :
+/// `sillage moteur ecran enregistrer 5 clip arreter`. Un nombre fait attendre, en secondes.
+fn engine_script(words: impl Iterator<Item = String>) {
+    use crate::engine::{api::*, Engine};
+    let e = Engine::start(|| {});
+    let ready = || {
+        std::thread::sleep(Duration::from_millis(150));
+        while e.state().busy {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    for w in words {
+        let mut set = e.state().settings;
+        let c = match w.as_str() {
+            "ecran" => Command::ChooseSource(SourceKind::Screen),
+            "fenetre" => Command::ChooseSource(SourceKind::Window),
+            "enregistrer" => Command::StartRecording,
+            "arreter" => Command::StopRecording,
+            "clips" => Command::SetReplay(true),
+            "sans-clips" => Command::SetReplay(false),
+            "clip" => Command::SaveClip,
+            "stream" => Command::StartStream,
+            "fin-stream" => Command::StopStream,
+            w => {
+                if let Ok(s) = w.parse::<f64>() {
+                    std::thread::sleep(Duration::from_secs_f64(s));
+                    let s = e.state();
+                    println!("{:?}\n  {:?}\n  {:?}\n  {:?}\n  niveaux {:.2?}, alerte {:?}", s.source, s.recording, s.replay, s.stream, s.levels, s.alert);
+                    continue;
+                }
+                match w.split_once('=') {
+                    Some(("codec", v)) => set.codec = Codec::parse(v).unwrap_or(set.codec),
+                    Some(("fps", v)) => set.fps = v.parse().unwrap_or(set.fps),
+                    Some(("url", v)) => (set.service, set.stream_url) = (Service::Custom, v.into()),
+                    Some(("cle", v)) => set.stream_key = v.into(),
+                    Some(("clip", v)) => set.clip_seconds = v.parse().unwrap_or(set.clip_seconds),
+                    _ => println!("mot inconnu : {w}"),
+                }
+                Command::SetSettings(set)
+            }
+        };
+        println!("> {w}");
+        e.send(c);
+        ready();
+    }
+    e.quit();
+    let s = e.state();
+    println!("fin : enregistrement {:?}, clip {:?}, raccourci {:?}, alerte {:?}", s.last_recording, s.last_clip, s.clip_shortcut, s.alert);
 }

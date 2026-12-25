@@ -1,0 +1,604 @@
+//! Chef d'orchestre : reçoit les commandes, lance et arrête la capture, tient [`State`] à jour.
+//!
+//! Une seule capture tourne, tant qu'une sortie en a besoin (enregistrement, clips ou stream).
+
+use super::api::*;
+use super::audio::{Block, Mixer, Tracks};
+use super::live::Live;
+use super::linux::{desktop, portal, sound, video};
+use super::output::{write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
+use super::Engine;
+use crate::bits::Codec;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Retard du son sur l'image : attente du mélangeur, plus un bloc AAC.
+const LATE_SOUND: Duration = Duration::from_millis(220);
+
+type Res<T> = Result<T, String>;
+
+pub enum Msg {
+    User(Command),
+    Chosen(Res<(SavedSource, Option<Thumbnail>)>),
+    /// Le numéro évite de confondre une capture arrêtée avec la suivante.
+    CaptureLost(u64, String),
+    SoundLost(String),
+    ClipSaved(Res<PathBuf>),
+    Shortcut(Option<String>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedSource {
+    kind: SourceKind,
+    token: Option<String>,
+}
+
+/// Distribue les paquets encodés. Appelé par les fils de capture, jamais par l'interface.
+#[derive(Default)]
+struct Hub {
+    file: Option<FileOutput>,
+    /// Arrêt demandé à cet instant : l'image s'arrête là, le son en retard finit d'arriver.
+    end: Option<i64>,
+    replay: Option<ReplayBuffer>,
+    live: Option<Arc<Live>>,
+    last: Option<i64>,
+    lost: u64,
+    seen: Option<Instant>,
+}
+
+impl Hub {
+    fn local(&mut self, p: Picture, fps: u32) {
+        let step = 1_000_000_000 / fps as i64;
+        if let Some(l) = self.last {
+            let missing = ((p.pts - l + step / 2) / step - 1).max(0);
+            if self.file.is_some() {
+                self.lost += missing as u64;
+            }
+        }
+        self.last = Some(p.pts);
+        self.seen = Some(Instant::now());
+        self.send(&Packet::Video(p));
+    }
+
+    fn send(&mut self, p: &Packet) {
+        let late = matches!((p, self.end), (Packet::Video(v), Some(end)) if v.pts > end);
+        if let Some(f) = self.file.as_ref().filter(|_| !late) {
+            f.send(p);
+        }
+        if let Some(r) = &mut self.replay {
+            r.push(p);
+        }
+    }
+
+    fn audio(&mut self, b: Block) {
+        if let (0, Some(l)) = (b.track, &self.live) {
+            l.audio(&b);
+        }
+        self.send(&Packet::Audio(b));
+    }
+}
+
+struct Session {
+    capture: video::Capture,
+    local: Option<video::Branch>,
+    live: Option<video::Branch>,
+    format: Format,
+    mixer: Arc<Mutex<Mixer>>,
+    stop: Arc<AtomicBool>,
+    mix: Option<std::thread::JoinHandle<()>>,
+    _sound: sound::Sound,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.mix.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Core {
+    state: Arc<Mutex<State>>,
+    tx: mpsc::Sender<Msg>,
+    hub: Arc<Mutex<Hub>>,
+    session: Option<Session>,
+    number: u64,
+    source: Option<SavedSource>,
+}
+
+pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
+    let settings: Settings = load("reglages.json").unwrap_or_default();
+    let source: Option<SavedSource> = load("source.json");
+    let shown = source.as_ref().map(|s| Source { kind: s.kind, size: None, max_fps: None, direct: None, thumbnail: None });
+    let state = Arc::new(Mutex::new(State { settings, source: shown, ..Default::default() }));
+    let (tx, rx) = mpsc::channel();
+    let (a, b) = (tx.clone(), tx.clone());
+    portal::clip_shortcut(
+        move |key| {
+            let _ = a.send(Msg::Shortcut(key));
+        },
+        move || {
+            let _ = b.send(Msg::User(Command::SaveClip));
+        },
+    );
+    let engine = Engine { tx: tx.clone(), state: state.clone(), thread: Default::default() };
+    let thread = std::thread::Builder::new().name("moteur".into()).spawn(move || {
+        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source };
+        let mut next = Instant::now();
+        loop {
+            let wait = if c.session.is_some() { Duration::from_millis(100) } else { Duration::from_secs(5) };
+            match rx.recv_timeout(wait) {
+                Ok(Msg::User(Command::Quit)) => {
+                    c.quit();
+                    on_change();
+                    return;
+                }
+                Ok(m) => c.handle(m),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(_) => {}
+            }
+            if Instant::now() >= next {
+                c.refresh();
+                next = Instant::now() + Duration::from_millis(90);
+            }
+            on_change();
+        }
+    });
+    *engine.thread.lock().unwrap() = thread.ok();
+    engine
+}
+
+fn load<T: for<'a> Deserialize<'a>>(name: &str) -> Option<T> {
+    serde_json::from_str(&std::fs::read_to_string(crate::home().join(name)).ok()?).ok()
+}
+
+/// Lisible par l'utilisateur seul : ces fichiers contiennent la clé de stream et le jeton de partage.
+fn save(name: &str, v: &impl Serialize) -> Res<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = crate::home().join(name);
+    let part = path.with_extension("part");
+    let text = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
+    let write = || {
+        std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&part)?.write_all(text.as_bytes())?;
+        std::fs::rename(&part, &path)
+    };
+    write().map_err(|e| format!("réglages non enregistrés : {e}"))
+}
+
+fn qp(q: Quality) -> u32 {
+    [30, 25, 21, 17][q as usize]
+}
+
+impl Core {
+    fn edit<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        f(&mut self.state.lock().unwrap())
+    }
+
+    fn settings(&self) -> Settings {
+        self.edit(|s| s.settings.clone())
+    }
+
+    fn alert(&self, level: Level, text: impl Into<String>) {
+        let text = text.into();
+        crate::log_line(&format!("[{level:?}] {text}"));
+        self.edit(|s| s.alert = Some(Alert { level, text }));
+    }
+
+    fn handle(&mut self, m: Msg) {
+        let r = match m {
+            Msg::User(c) => self.command(c),
+            Msg::Chosen(r) => {
+                self.edit(|s| s.busy = false);
+                r.and_then(|(saved, thumbnail)| self.chosen(saved, thumbnail))
+            }
+            Msg::CaptureLost(n, why) => {
+                if n == self.number && self.session.is_some() {
+                    self.lost(&why);
+                }
+                Ok(())
+            }
+            Msg::SoundLost(e) => {
+                self.alert(Level::Warning, format!("{e}. La vidéo continue sans le son."));
+                Ok(())
+            }
+            Msg::ClipSaved(r) => r.map(|p| {
+                desktop::beep(1200, 1);
+                self.edit(|s| s.last_clip = Some(p));
+            }),
+            Msg::Shortcut(k) => {
+                self.edit(|s| s.clip_shortcut = k);
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            self.alert(Level::Error, e);
+        }
+    }
+
+    fn command(&mut self, c: Command) -> Res<()> {
+        match c {
+            Command::ChooseSource(kind) => {
+                if self.session.is_some() {
+                    return Err("arrêtez d'abord l'enregistrement, les clips et le stream pour changer de source".into());
+                }
+                self.edit(|s| s.busy = true);
+                let tx = self.tx.clone();
+                // Le bureau attend l'utilisateur : le moteur, lui, doit rester disponible.
+                std::thread::spawn(move || {
+                    let r = portal::Portal::open(kind, None).map(|p| (SavedSource { kind, token: p.token.clone() }, video::thumbnail(&p)));
+                    let _ = tx.send(Msg::Chosen(r));
+                });
+                Ok(())
+            }
+            Command::SetSettings(mut n) => {
+                n.fps = n.fps.clamp(24, 240);
+                n.clip_seconds = n.clip_seconds.clamp(15, 300);
+                n.stream_kbps = n.stream_kbps.clamp(500, 50_000);
+                let old = self.settings();
+                self.edit(|s| s.settings = n.clone());
+                if let Some(s) = &self.session {
+                    s.mixer.lock().unwrap().tracks = n.audio;
+                }
+                if old.clip_seconds != n.clip_seconds {
+                    if let Some(r) = &mut self.hub.lock().unwrap().replay {
+                        r.set_seconds(n.clip_seconds);
+                    }
+                }
+                save("reglages.json", &n)
+            }
+            Command::SetAudio(t, a) => {
+                let mut n = self.settings();
+                n.audio[t as usize] = a;
+                self.command(Command::SetSettings(n))
+            }
+            Command::StartRecording => self.start_recording().inspect_err(|_| self.release()),
+            Command::StopRecording => self.stop_recording(),
+            Command::SetReplay(true) => {
+                if self.hub.lock().unwrap().replay.is_some() {
+                    return Ok(());
+                }
+                self.local().inspect_err(|_| self.release())?;
+                let seconds = self.settings().clip_seconds;
+                self.hub.lock().unwrap().replay = Some(ReplayBuffer::new(seconds));
+                self.edit(|s| s.replay = Some(Replay { seconds: 0.0, bytes: 0 }));
+                self.key();
+                Ok(())
+            }
+            Command::SetReplay(false) => {
+                self.hub.lock().unwrap().replay = None;
+                self.edit(|s| s.replay = None);
+                self.release();
+                Ok(())
+            }
+            Command::SaveClip => self.save_clip(),
+            Command::StartStream => self.start_stream().inspect_err(|_| {
+                self.edit(|s| s.stream = None);
+                self.release();
+            }),
+            Command::StopStream => {
+                self.stop_stream();
+                self.release();
+                Ok(())
+            }
+            Command::DismissAlert => {
+                self.edit(|s| s.alert = None);
+                Ok(())
+            }
+            Command::Quit => Ok(()),
+        }
+    }
+
+    fn chosen(&mut self, saved: SavedSource, thumbnail: Option<Thumbnail>) -> Res<()> {
+        let source = Source { kind: saved.kind, size: None, max_fps: None, direct: None, thumbnail: thumbnail.map(Arc::new) };
+        self.edit(|s| s.source = Some(source));
+        save("source.json", &saved)?;
+        self.source = Some(saved);
+        Ok(())
+    }
+
+    /// Lance la capture et le son s'ils ne tournent pas déjà.
+    fn session(&mut self) -> Res<&mut Session> {
+        if self.session.is_none() {
+            self.edit(|s| s.busy = true);
+            let r = self.open();
+            self.edit(|s| s.busy = false);
+            self.session = Some(r?);
+        }
+        self.session.as_mut().ok_or_else(|| "capture indisponible".into())
+    }
+
+    fn open(&mut self) -> Res<Session> {
+        let mut saved = self.source.clone().ok_or("choisissez d'abord le jeu ou l'écran à enregistrer")?;
+        let set = self.settings();
+        video::init()?;
+        let gpu = video::Gpu::find()?;
+        self.number += 1;
+        let n = self.number;
+        let mut attempt = |direct: bool| {
+            let p = portal::Portal::open(saved.kind, saved.token.as_deref())?;
+            // Le jeton ne sert qu'une fois : il faut garder le nouveau.
+            saved.token = p.token.clone();
+            save("source.json", &saved)?;
+            let tx = self.tx.clone();
+            video::Capture::start(p, &gpu, set.fps, direct, move |e| {
+                let _ = tx.send(Msg::CaptureLost(n, e));
+            })
+        };
+        let capture = match attempt(true) {
+            Err(e) if !e.contains("choisi") => {
+                crate::log_line(&format!("image non partagée par la carte graphique ({e}), essai par le processeur"));
+                attempt(false)
+            }
+            r => r,
+        }?;
+        self.source = Some(saved);
+        let i = capture.info.clone();
+        self.edit(|s| {
+            if let Some(src) = &mut s.source {
+                (src.size, src.max_fps, src.direct) = (Some((i.width, i.height)), i.max_fps, Some(i.direct));
+            }
+        });
+        if let Some(hz) = i.max_fps.filter(|hz| hz + 1.0 < set.fps as f64) {
+            self.alert(Level::Warning, format!("L'écran est réglé sur {hz:.0} Hz : la vidéo à {} images/s contiendra des images répétées.", set.fps));
+        }
+
+        let mut tracks = Tracks::new(&set.audio, set.separate_tracks)?;
+        let format = Format { codec: set.codec, width: i.width, height: i.height, fps: set.fps, audio: tracks.describe() };
+        let mixer = Arc::new(Mutex::new(Mixer::new(sound::now(), set.audio)));
+        let (m, tx) = (mixer.clone(), self.tx.clone());
+        let sound = sound::Sound::start(
+            Arc::new(move |t, at, pcm: &[f32]| m.lock().unwrap().push(t, at, pcm)),
+            move |e| {
+                let _ = tx.send(Msg::SoundLost(e));
+            },
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let (m, s, hub) = (mixer.clone(), stop.clone(), self.hub.clone());
+        let mix = std::thread::Builder::new().name("mélange".into()).spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                let next = m.lock().unwrap().pull(sound::now());
+                match next {
+                    Some((pts, pcm)) => {
+                        let blocks = tracks.encode(pts, &pcm);
+                        let mut hub = hub.lock().unwrap();
+                        blocks.into_iter().for_each(|b| hub.audio(b));
+                    }
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        Ok(Session { capture, local: None, live: None, format, mixer, stop, mix: mix.ok(), _sound: sound })
+    }
+
+    /// Ajoute l'encodeur commun à l'enregistrement et aux clips.
+    fn local(&mut self) -> Res<Format> {
+        let set = self.settings();
+        let hub = self.hub.clone();
+        let s = self.session()?;
+        if s.local.is_none() {
+            let fps = s.format.fps;
+            s.format.codec = set.codec;
+            let spec = video::EncoderSpec { codec: set.codec, rate: video::Rate::Quality(qp(set.quality)), fps };
+            {
+                let mut h = hub.lock().unwrap();
+                (h.last, h.seen) = (None, Some(Instant::now()));
+            }
+            s.local = Some(s.capture.add(spec, move |p| hub.lock().unwrap().local(p, fps))?);
+        }
+        Ok(s.format.clone())
+    }
+
+    fn key(&self) {
+        if let Some((s, b)) = self.session.as_ref().and_then(|s| Some((s, s.local.as_ref()?))) {
+            s.capture.force_key(b);
+        }
+    }
+
+    fn file(&self, prefix: &str) -> Res<PathBuf> {
+        let dir = self.settings().folder.unwrap_or_else(desktop::videos);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("impossible de créer {} : {e}", dir.display()))?;
+        let name = format!("{prefix} {}", desktop::stamp());
+        let mut path = dir.join(format!("{name}.mp4"));
+        let mut n = 2;
+        while path.exists() {
+            path = dir.join(format!("{name} ({n}).mp4"));
+            n += 1;
+        }
+        Ok(path)
+    }
+
+    fn start_recording(&mut self) -> Res<()> {
+        if self.hub.lock().unwrap().file.is_some() {
+            return Ok(());
+        }
+        let format = self.local()?;
+        let path = self.file("Sillage")?;
+        let out = FileOutput::start(path.clone(), &format)?;
+        {
+            let mut h = self.hub.lock().unwrap();
+            h.file = Some(out);
+            h.end = None;
+            h.lost = 0;
+        }
+        self.key();
+        self.edit(|s| s.recording = Some(Recording { since: Instant::now(), path, bytes: 0, lost: 0 }));
+        Ok(())
+    }
+
+    fn stop_recording(&mut self) -> Res<()> {
+        self.hub.lock().unwrap().end = Some(sound::now());
+        self.edit(|s| s.recording = None);
+        if self.session.is_some() && self.hub.lock().unwrap().file.is_some() {
+            std::thread::sleep(LATE_SOUND);
+        }
+        let file = self.hub.lock().unwrap().file.take();
+        let r = file.map(FileOutput::finish);
+        self.release();
+        if let Some(r) = r {
+            let path = r?;
+            self.edit(|s| s.last_recording = Some(path));
+        }
+        Ok(())
+    }
+
+    fn save_clip(&mut self) -> Res<()> {
+        let ready = self.hub.lock().unwrap().replay.is_some();
+        let Some(s) = self.session.as_ref().filter(|_| ready) else {
+            return Err("activez d'abord les clips".into());
+        };
+        let (format, path, tx) = (s.format.clone(), self.file("Clip")?, self.tx.clone());
+        let (hub, end) = (self.hub.clone(), sound::now());
+        std::thread::spawn(move || {
+            std::thread::sleep(LATE_SOUND);
+            let mut packets = hub.lock().unwrap().replay.as_ref().map(ReplayBuffer::snapshot).unwrap_or_default();
+            packets.retain(|p| !matches!(p, Packet::Video(v) if v.pts > end));
+            let r = write_clip(&path, &format, &packets).map(|_| path);
+            let _ = tx.send(Msg::ClipSaved(r));
+        });
+        Ok(())
+    }
+
+    fn start_stream(&mut self) -> Res<()> {
+        if self.hub.lock().unwrap().live.is_some() {
+            return Ok(());
+        }
+        let set = self.settings();
+        let target = super::live::Target::new(&set)?;
+        // Twitch n'accepte que le H.264 pour tout le monde ; YouTube prend aussi HEVC et AV1.
+        let codec = if set.service == Service::YouTube { set.codec } else { Codec::H264 };
+        let hub = self.hub.clone();
+        let s = self.session()?;
+        let format = Format { codec, ..s.format.clone() };
+        let live = Arc::new(Live::start(target, format, set.stream_kbps));
+        let spec = video::EncoderSpec { codec, rate: video::Rate::Constant(set.stream_kbps), fps: s.format.fps };
+        let out = live.clone();
+        s.live = Some(s.capture.add(spec, move |p| out.video(&p))?);
+        hub.lock().unwrap().live = Some(live);
+        self.edit(|st| st.stream = Some(Stream { status: StreamStatus::Connecting, since: None, kbps: 0, dropped: 0 }));
+        Ok(())
+    }
+
+    fn stop_stream(&mut self) {
+        let live = self.hub.lock().unwrap().live.take();
+        if let Some(s) = &mut self.session {
+            if let Some(b) = s.live.take() {
+                s.capture.remove(b);
+            }
+        }
+        if let Some(l) = live {
+            l.stop();
+        }
+        self.edit(|s| s.stream = None);
+    }
+
+    /// Arrête ce qui ne sert plus à personne.
+    fn release(&mut self) {
+        let (local, live) = {
+            let h = self.hub.lock().unwrap();
+            (h.file.is_some() || h.replay.is_some(), h.live.is_some())
+        };
+        let Some(s) = &mut self.session else { return };
+        if !local {
+            if let Some(b) = s.local.take() {
+                s.capture.remove(b);
+            }
+        }
+        if !local && !live {
+            self.session = None;
+            self.edit(|s| s.levels = [0.0; 3]);
+        }
+    }
+
+    /// La capture s'est arrêtée toute seule : on sauve ce qui peut l'être et on le dit.
+    fn lost(&mut self, why: &str) {
+        let (file, had_replay, had_live) = {
+            let mut h = self.hub.lock().unwrap();
+            (h.file.take(), h.replay.take().is_some(), h.live.is_some())
+        };
+        let recording = file.is_some();
+        let saved = file.map(FileOutput::finish);
+        self.stop_stream();
+        self.session = None;
+        self.edit(|s| {
+            (s.recording, s.replay, s.levels) = (None, None, [0.0; 3]);
+            if let Some(Ok(p)) = &saved {
+                s.last_recording = Some(p.clone());
+            }
+        });
+        let what = match (recording, had_live, had_replay) {
+            (true, true, _) => "L'enregistrement et le stream se sont arrêtés",
+            (true, ..) => "L'enregistrement s'est arrêté",
+            (_, true, _) => "Le stream s'est arrêté",
+            _ => "Les clips se sont arrêtés",
+        };
+        let end = match saved {
+            Some(Ok(_)) => " La vidéo est sauvegardée jusque-là.",
+            Some(Err(_)) => " La vidéo n'a pas pu être terminée.",
+            None => "",
+        };
+        self.alert(Level::Error, format!("{what} : {why}.{end}"));
+        desktop::beep(300, 3);
+    }
+
+    fn refresh(&mut self) {
+        let mut stuck = false;
+        let mut full = false;
+        {
+            let h = self.hub.lock().unwrap();
+            let levels = self.session.as_ref().map(|s| s.mixer.lock().unwrap().levels);
+            let mut s = self.state.lock().unwrap();
+            if let (Some(r), Some(f)) = (&mut s.recording, &h.file) {
+                (r.bytes, r.lost) = (f.bytes(), h.lost);
+                full = f.failed();
+            }
+            if let (Some(r), Some(b)) = (&mut s.replay, &h.replay) {
+                (r.seconds, r.bytes) = (b.seconds(), b.bytes());
+            }
+            if let (Some(st), Some(l)) = (&mut s.stream, &h.live) {
+                l.status(st);
+            }
+            if let Some(l) = levels {
+                s.levels = l;
+            }
+            if h.file.is_some() || h.replay.is_some() {
+                stuck = h.seen.is_some_and(|t| t.elapsed() > Duration::from_secs(4));
+            }
+        }
+        let dir = self.settings().folder.unwrap_or_else(|| videos_once().clone());
+        let free = desktop::free_disk(&dir);
+        self.edit(|s| s.free_disk = free);
+        if stuck {
+            self.lost("l'encodeur ne donne plus d'images");
+        } else if full {
+            self.lost("le fichier ne peut plus être écrit, le disque est peut-être plein");
+        }
+        // Le stream s'est arrêté pour de bon : clé refusée ou coupure trop longue.
+        let ended = self.hub.lock().unwrap().live.as_ref().and_then(|l| l.ended());
+        if let Some(e) = ended {
+            self.stop_stream();
+            self.release();
+            self.alert(Level::Error, format!("Le stream s'est arrêté : {e}."));
+            desktop::beep(300, 3);
+        }
+    }
+
+    fn quit(&mut self) {
+        self.stop_stream();
+        self.hub.lock().unwrap().replay = None;
+        if let Err(e) = self.stop_recording() {
+            self.alert(Level::Error, e);
+        }
+        self.session = None;
+    }
+}
+
+/// Le dossier Vidéos est demandé une seule fois au bureau.
+fn videos_once() -> &'static PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(desktop::videos)
+}

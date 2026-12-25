@@ -20,10 +20,20 @@ features = [
 ]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14.3", default-features = false, features = ["screencast", "tokio"] }
+ashpd = { version = "0.14.3", default-features = false, features = ["global_shortcuts", "screencast", "tokio"] }
+fdk-aac = "0.8.0"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "wayland", "x11", "clipboard"] }
 libc = { version = "0.2.192", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
+pipewire = "0.10.1"
+gstreamer = "0.25.4"
+gstreamer-app = "0.25.2"
+gstreamer-video = "0.25.4"
+futures-util = { version = "0.3.34", default-features = false }
+rml_rtmp = "0.8.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.12"
+bytes = "1.12.2"
 
 [profile.release]
 lto = "thin"

@@ -6,6 +6,7 @@
 use crate::bits::Codec;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
@@ -24,6 +25,8 @@ pub enum Command {
     StopStream,
     SetAudio(Track, AudioTrack),
     DismissAlert,
+    /// Termine proprement les fichiers en cours. Voir `Engine::quit`.
+    Quit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -78,6 +81,7 @@ pub struct Settings {
     pub audio: [AudioTrack; 3],
     /// Écrit aussi chaque piste à part, pour le montage. La première piste est toujours le mélange.
     pub separate_tracks: bool,
+    /// De 15 à 300.
     pub clip_seconds: u32,
     /// `None` : dossier Vidéos/Sillage.
     pub folder: Option<PathBuf>,
@@ -123,6 +127,8 @@ pub struct State {
     pub levels: [f32; 3],
     /// Raccourci de clip attribué par le bureau, par exemple « Alt+F10 ».
     pub clip_shortcut: Option<String>,
+    /// Octets libres sur le disque des vidéos.
+    pub free_disk: Option<u64>,
     pub alert: Option<Alert>,
 }
 
@@ -134,6 +140,22 @@ pub struct Source {
     pub max_fps: Option<f64>,
     /// L'image reste sur la carte graphique (sinon le processeur la copie, ce qui coûte des FPS).
     pub direct: Option<bool>,
+    /// Image fixe pour l'interface, prise au début de la capture.
+    pub thumbnail: Option<Arc<Thumbnail>>,
+}
+
+/// Pixels RGBA, ligne par ligne, sans espace.
+#[derive(PartialEq)]
+pub struct Thumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for Thumbnail {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}x{}", self.width, self.height)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +163,8 @@ pub struct Recording {
     pub since: Instant,
     pub path: PathBuf,
     pub bytes: u64,
+    /// Images que l'encodeur n'a pas pu traiter à temps.
+    pub lost: u64,
 }
 
 #[derive(Clone, Debug)]

@@ -1,13 +1,13 @@
 //! Moteur simulé, pour l'interface et ses captures d'écran.
 
 use super::api::*;
-use super::Engine;
+use super::{Engine, Msg};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
-    let (tx, rx) = mpsc::channel();
-    let state = Arc::new(Mutex::new(State { clip_shortcut: Some("Alt+F10".into()), ..Default::default() }));
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let state = Arc::new(Mutex::new(State { clip_shortcut: Some("Alt+F10".into()), free_disk: Some(412_000_000_000), ..Default::default() }));
     let shared = state.clone();
     std::thread::spawn(move || loop {
         let cmd = rx.recv_timeout(Duration::from_millis(100));
@@ -16,7 +16,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
         }
         let mut s = shared.lock().unwrap();
         let asked = cmd.is_ok();
-        if let Ok(c) = cmd {
+        if let Ok(Msg::User(c)) = cmd {
             apply(&mut s, c);
         }
         let live = s.recording.is_some() || s.replay.is_some() || s.stream.is_some();
@@ -43,18 +43,18 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
             on_change();
         }
     });
-    Engine { tx, state }
+    Engine { tx, state, thread: Default::default() }
 }
 
 fn apply(s: &mut State, c: Command) {
     let folder = std::path::PathBuf::from("/home/joueur/Vidéos/Sillage");
     match c {
         Command::ChooseSource(kind) => {
-            s.source = Some(Source { kind, size: Some((1920, 1080)), max_fps: Some(360.0), direct: Some(true) });
+            s.source = Some(Source { kind, size: Some((1920, 1080)), max_fps: Some(360.0), direct: Some(true), thumbnail: None });
         }
         Command::SetSettings(n) => s.settings = n,
         Command::StartRecording => {
-            s.recording = Some(Recording { since: Instant::now(), path: folder.join("Jeu 2026-12-25 21-46.mp4"), bytes: 0 });
+            s.recording = Some(Recording { since: Instant::now(), path: folder.join("Jeu 2026-12-25 21-46.mp4"), bytes: 0, lost: 0 });
         }
         Command::StopRecording => s.last_recording = s.recording.take().map(|r| r.path),
         Command::SetReplay(on) => s.replay = on.then_some(Replay { seconds: 0.0, bytes: 0 }),
@@ -72,5 +72,6 @@ fn apply(s: &mut State, c: Command) {
         Command::StopStream => s.stream = None,
         Command::SetAudio(t, a) => s.settings.audio[t as usize] = a,
         Command::DismissAlert => s.alert = None,
+        Command::Quit => {}
     }
 }

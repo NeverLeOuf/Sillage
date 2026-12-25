@@ -1,0 +1,255 @@
+//! Sorties communes à Windows et à Linux : fichier vidéo et mémoire des clips.
+//! Elles reçoivent des images et des blocs déjà encodés ; rien n'est encodé deux fois.
+
+use super::audio::Block;
+use crate::bits::{Codec, Sample};
+use crate::mp4::Mp4Writer;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+
+/// Image encodée et datée (horloge monotone, en nanosecondes).
+#[derive(Clone)]
+pub struct Picture {
+    pub pts: i64,
+    pub sample: Arc<Sample>,
+}
+
+#[derive(Clone)]
+pub enum Packet {
+    Video(Picture),
+    Audio(Block),
+}
+
+/// Ce qu'il faut savoir pour écrire les en-têtes.
+#[derive(Clone, Debug)]
+pub struct Format {
+    pub codec: Codec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub audio: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// Écrit un MP4 à partir de paquets datés.
+pub struct Muxer {
+    out: Mp4Writer<BufWriter<File>>,
+    fps: i64,
+    first: Option<i64>,
+    /// Dernière image, gardée jusqu'à la suivante pour connaître sa durée.
+    held: Option<(i64, Arc<Sample>)>,
+    early: Vec<Block>,
+    heard: Vec<bool>,
+}
+
+impl Muxer {
+    pub fn create(path: &Path, f: &Format) -> std::io::Result<Muxer> {
+        let file = BufWriter::with_capacity(1 << 20, File::create(path)?);
+        let mut out = Mp4Writer::new(file, f.codec, f.width, f.height, f.fps);
+        for (name, config) in &f.audio {
+            out.add_audio(name, config.clone());
+        }
+        Ok(Muxer { out, fps: f.fps as i64, first: None, held: None, early: vec![], heard: vec![false; f.audio.len()] })
+    }
+
+    pub fn write(&mut self, p: &Packet) -> std::io::Result<()> {
+        match p {
+            Packet::Video(v) => {
+                if self.first.is_none() {
+                    if !v.sample.key {
+                        return Ok(());
+                    }
+                    self.first = Some(v.pts);
+                }
+                let first = self.first.unwrap_or(v.pts);
+                let n = ((v.pts - first) * self.fps + 500_000_000) / 1_000_000_000;
+                match self.held.take() {
+                    // Deux images au même instant : la suivante prend la place d'après.
+                    Some((m, s)) => {
+                        let n = n.max(m + 1);
+                        self.put(&s, (n - m) as u32)?;
+                        self.held = Some((n, v.sample.clone()));
+                    }
+                    None => self.held = Some((n, v.sample.clone())),
+                }
+            }
+            Packet::Audio(b) => {
+                // Le fichier ne s'ouvre qu'à la deuxième image : le son arrivé avant attend.
+                self.early.push(b.clone());
+                if self.early.len() > 400 {
+                    self.early.remove(0);
+                }
+            }
+        }
+        self.drain();
+        Ok(())
+    }
+
+    fn drain(&mut self) {
+        let Some(first) = self.first.filter(|_| self.out.started()) else { return };
+        for b in self.early.drain(..).filter(|b| b.pts >= first) {
+            // Seul le premier bloc de chaque piste porte un retard ; les autres suivent.
+            let late = if self.heard[b.track] { 0 } else { ((b.pts - first) / 1_000_000) as u32 };
+            self.heard[b.track] = true;
+            self.out.push_audio(b.track, b.data.to_vec(), late);
+        }
+    }
+
+    fn put(&mut self, s: &Sample, frames: u32) -> std::io::Result<()> {
+        self.out.push(Sample { data: s.data.clone(), key: s.key, headers: s.headers.clone(), frames })
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.out.bytes()
+    }
+
+    /// Termine le fichier et rend le nombre d'images.
+    pub fn finish(mut self) -> std::io::Result<usize> {
+        if let Some((_, s)) = self.held.take() {
+            self.put(&s, 1)?;
+        }
+        self.drain();
+        let (n, file) = self.out.finish()?;
+        file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        Ok(n)
+    }
+}
+
+/// Enregistrement sur un fil à part : un disque lent ne doit pas bloquer la capture.
+pub struct FileOutput {
+    pub path: PathBuf,
+    tx: Option<mpsc::Sender<Packet>>,
+    bytes: Arc<std::sync::atomic::AtomicU64>,
+    thread: Option<JoinHandle<Result<usize, String>>>,
+}
+
+impl FileOutput {
+    pub fn start(path: PathBuf, f: &Format) -> Result<FileOutput, String> {
+        let mut m = Muxer::create(&path, f).map_err(|e| format!("impossible d'écrire dans {} : {e}", path.display()))?;
+        let (tx, rx) = mpsc::channel::<Packet>();
+        let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = bytes.clone();
+        let thread = std::thread::spawn(move || {
+            for p in rx {
+                m.write(&p).map_err(|e| e.to_string())?;
+                count.store(m.bytes(), std::sync::atomic::Ordering::Relaxed);
+            }
+            m.finish().map_err(|e| e.to_string())
+        });
+        Ok(FileOutput { path, tx: Some(tx), bytes, thread: Some(thread) })
+    }
+
+    pub fn send(&self, p: &Packet) {
+        if let Some(t) = &self.tx {
+            // Si l'écriture s'est arrêtée (disque plein), `failed` le signale.
+            let _ = t.send(p.clone());
+        }
+    }
+
+    pub fn failed(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| t.is_finished())
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn finish(mut self) -> Result<PathBuf, String> {
+        self.tx = None;
+        let n = self.thread.take().map_or(Ok(0), |t| t.join().unwrap_or_else(|_| Err("erreur interne".into())))?;
+        if n == 0 {
+            let _ = std::fs::remove_file(&self.path);
+            return Err("aucune image reçue, le fichier est vide".into());
+        }
+        Ok(self.path.clone())
+    }
+}
+
+/// Dernières secondes, gardées en mémoire vive par groupes commençant par une image clé.
+pub struct ReplayBuffer {
+    packets: VecDeque<Packet>,
+    bytes: u64,
+    keep: i64,
+}
+
+fn pts(p: &Packet) -> i64 {
+    match p {
+        Packet::Video(v) => v.pts,
+        Packet::Audio(b) => b.pts,
+    }
+}
+
+fn size(p: &Packet) -> u64 {
+    match p {
+        Packet::Video(v) => v.sample.data.len() as u64,
+        Packet::Audio(b) => b.data.len() as u64,
+    }
+}
+
+fn is_key(p: &Packet) -> bool {
+    matches!(p, Packet::Video(v) if v.sample.key)
+}
+
+impl ReplayBuffer {
+    pub fn new(seconds: u32) -> ReplayBuffer {
+        ReplayBuffer { packets: VecDeque::new(), bytes: 0, keep: seconds as i64 * 1_000_000_000 }
+    }
+
+    pub fn set_seconds(&mut self, seconds: u32) {
+        self.keep = seconds as i64 * 1_000_000_000;
+    }
+
+    pub fn push(&mut self, p: &Packet) {
+        self.bytes += size(p);
+        self.packets.push_back(p.clone());
+        if !is_key(p) {
+            return;
+        }
+        // On retire le groupe le plus ancien tant que le suivant suffit à couvrir la durée voulue.
+        let newest = pts(p);
+        while let Some(next) = self.packets.iter().skip(1).position(is_key).map(|i| i + 1) {
+            if newest - pts(&self.packets[next]) < self.keep {
+                break;
+            }
+            for old in self.packets.drain(..next) {
+                self.bytes -= size(&old);
+            }
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn seconds(&self) -> f32 {
+        let first = self.packets.iter().find(|p| is_key(p)).map(pts);
+        let last = self.packets.back().map(pts);
+        first.zip(last).map_or(0.0, |(a, b)| ((b - a).max(0) as f32 / 1e9).min(self.keep as f32 / 1e9))
+    }
+
+    /// Copie légère (les données sont partagées), à écrire sur un autre fil.
+    pub fn snapshot(&self) -> Vec<Packet> {
+        self.packets.iter().cloned().collect()
+    }
+}
+
+pub fn write_clip(path: &Path, f: &Format, packets: &[Packet]) -> Result<(), String> {
+    let run = || -> std::io::Result<usize> {
+        let mut m = Muxer::create(path, f)?;
+        for p in packets {
+            m.write(p)?;
+        }
+        m.finish()
+    };
+    match run() {
+        Ok(0) => {
+            let _ = std::fs::remove_file(path);
+            Err("pas encore d'image à sauvegarder".into())
+        }
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("clip non écrit : {e}")),
+    }
+}

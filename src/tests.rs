@@ -135,3 +135,86 @@ fn screen_limit() {
     assert_eq!(crate::linux::screen_limit(&line(", max-framerate=(fraction)119880/1000, a=b")), Some(119.88));
     assert_eq!(crate::linux::screen_limit(&line("")), None);
 }
+
+/// Son et image restent calés : un bip et une image clé au même instant, dans le fichier et dans un clip.
+#[cfg(target_os = "linux")]
+#[test]
+fn audio_video_sync() {
+    use crate::engine::{api::*, audio::*, output::*};
+    use std::sync::Arc;
+    let dir = std::env::var("STREAMS").unwrap_or("/tmp/s".into());
+    let on = [AudioTrack { enabled: true, volume: 1.0 }; 3];
+    let start = 5_000_000_000_000i64;
+    let (mut mixer, mut tracks) = (Mixer::new(start, on), Tracks::new(&on, true).unwrap());
+    let mut packets = vec![];
+    // Micro : un bip de 10 ms à 1,000 s après le début de la vidéo. Jeu : silence. Discord : rien du tout.
+    let video0 = start + 333_000_000;
+    for ms in (0..3000).step_by(10) {
+        let at = start + ms * 1_000_000;
+        let beep = at >= video0 + 1_000_000_000 && at < video0 + 1_010_000_000;
+        let pcm: Vec<f32> = (0..960).map(|i| if beep { ((i / 2) as f32 * 0.2).sin() * 0.7 } else { 0.0 }).collect();
+        // Une source réelle livre avec un peu de gigue.
+        mixer.push(Track::Mic, at + (ms * 7919 % 9) * 1_000_000, &pcm);
+        mixer.push(Track::Game, at, &[0.0; 960]);
+        while let Some((pts, out)) = mixer.pull(at) {
+            packets.extend(tracks.encode(pts, &out).into_iter().map(Packet::Audio));
+        }
+    }
+    let d = std::fs::read(format!("{dir}/a.h264")).unwrap();
+    for (i, u) in units(Codec::H264, &d).iter().enumerate().filter(|(i, _)| !(70..73).contains(i)) {
+        packets.push(Packet::Video(Picture { pts: video0 + i as i64 * 1_000_000_000 / 60, sample: Arc::new(to_sample(Codec::H264, u)) }));
+    }
+    packets.sort_by_key(|p| match p { Packet::Video(v) => v.pts, Packet::Audio(b) => b.pts + 150_000_000 });
+    let f = Format { codec: Codec::H264, width: 1920, height: 1080, fps: 60, audio: tracks.describe() };
+    assert_eq!(f.audio.len(), 4);
+    write_clip(format!("{dir}/son.mp4").as_ref(), &f, &packets).unwrap();
+    let mut r = ReplayBuffer::new(1);
+    packets.iter().for_each(|p| r.push(p));
+    assert!((1.0..3.1).contains(&r.seconds()) || r.seconds() == 1.0, "{}", r.seconds());
+    write_clip(format!("{dir}/clip.mp4").as_ref(), &f, &r.snapshot()).unwrap();
+}
+
+/// Envoie chaque format à un vrai serveur RTMP (ffmpeg) et vérifie que toutes les images arrivent.
+#[cfg(target_os = "linux")]
+#[test]
+fn rtmp_all_codecs() {
+    use crate::engine::{api::*, audio::*, live::*, output::*};
+    use std::sync::Arc;
+    use std::time::Duration;
+    let dir = std::env::var("STREAMS").unwrap_or("/tmp/s".into());
+    for (i, (file, codec)) in [("a.h264", Codec::H264), ("a.hevc", Codec::Hevc), ("a.av1", Codec::Av1)].into_iter().enumerate() {
+        let (url, out) = (format!("rtmp://127.0.0.1:{}/app", 19360 + i), format!("{dir}/{file}.flv"));
+        let mut server = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-listen", "1", "-i", &format!("{url}/cle"), "-c", "copy", &out])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let set = Settings { service: Service::Custom, stream_url: url, stream_key: "cle".into(), ..Default::default() };
+        let mut aac = Aac::new(192_000).unwrap();
+        let f = Format { codec, width: 1920, height: 1080, fps: 60, audio: vec![("Mélange", aac.config.clone())] };
+        let live = Live::start(Target::new(&set).unwrap(), f, 6000);
+        let mut s = Stream { status: StreamStatus::Connecting, since: None, kbps: 0, dropped: 0 };
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            live.status(&mut s);
+            if s.status == StreamStatus::Live { break }
+        }
+        assert_eq!(s.status, StreamStatus::Live, "{file} : {:?}", live.ended());
+        let d = std::fs::read(format!("{dir}/{file}")).unwrap();
+        for (n, u) in units(codec, &d).iter().enumerate() {
+            let pts = 7_000_000_000 + n as i64 * 1_000_000_000 / 60;
+            live.video(&Picture { pts, sample: Arc::new(to_sample(codec, u)) });
+            if let Some(b) = aac.encode(&[0; 2048]) {
+                live.audio(&Block { track: 0, pts, data: b.into() });
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        live.stop();
+        server.wait().unwrap();
+        let n = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-count_frames", "-select_streams", "v", "-show_entries", "stream=codec_name,nb_read_frames", "-of", "csv=p=0", &out])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&n.stdout).trim(), format!("{},150", codec.name()));
+    }
+}
