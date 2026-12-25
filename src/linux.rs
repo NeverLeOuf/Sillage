@@ -4,7 +4,8 @@
 use crate::bench::{parse_csv, Fps};
 use crate::bits::Codec;
 use crate::common::{ask, quality_name, save_results, settings, Options, Quality};
-use crate::{home, log};
+use crate::ui::{wait_button, Wait};
+use crate::{home, log, say};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
 use std::fs;
@@ -16,10 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Res<T> = Result<T, String>;
 
-const INSTALL: &str = "sudo pacman -S --needed gst-plugins-good gst-plugins-bad gst-plugin-va gst-plugin-pipewire mangohud";
+const INSTALL_MANGOHUD: &str = "MangoHud n'est pas installé. Il se trouve dans votre gestionnaire de paquets sous le nom « mangohud ».";
 const PASS: u64 = if cfg!(debug_assertions) { 3 } else { 40 };
 const PASS_OTHER: u64 = 2 * PASS;
-const RIVALS: [&str; 2] = ["OBS", "GPU Screen Recorder"];
+pub const RIVALS: [&str; 2] = ["OBS", "GPU Screen Recorder"];
 
 // ---------------------------------------------------------------- Partage d'écran
 
@@ -82,8 +83,24 @@ fn read(p: impl AsRef<Path>) -> String {
     fs::read_to_string(p).unwrap_or_default().trim().to_string()
 }
 
+/// Programme GStreamer : celui de l'AppImage s'il existe, sinon celui du système.
+/// Les réglages ne valent que pour lui, pour ne pas perturber les autres programmes lancés.
+fn gst(tool: &str) -> Command {
+    let Some(dir) = std::env::var_os("APPDIR").map(|d| PathBuf::from(d).join("usr")).filter(|d| d.join("bin").join(tool).exists()) else {
+        return Command::new(tool);
+    };
+    let mut c = Command::new(dir.join("bin").join(tool));
+    c.env("LD_LIBRARY_PATH", dir.join("lib"))
+        .env("GST_PLUGIN_SYSTEM_PATH_1_0", dir.join("lib/gstreamer-1.0"))
+        .env("GST_PLUGIN_SCANNER_1_0", dir.join("libexec/gst-plugin-scanner"))
+        .env("GST_REGISTRY_1_0", home().join("gstreamer-registre.bin"))
+        .env_remove("GST_PLUGIN_PATH")
+        .env_remove("GST_PLUGIN_PATH_1_0");
+    c
+}
+
 fn inspect(element: &str) -> Option<String> {
-    let o = Command::new("gst-inspect-1.0").args(["--no-colors", element]).output().ok()?;
+    let o = gst("gst-inspect-1.0").args(["--no-colors", element]).output().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
@@ -176,9 +193,10 @@ fn pipeline(o: &Options, gpu: &Gpu, fd: i32, node: u32, path: &Path, dmabuf: boo
         Codec::Hevc => "h265enc",
         Codec::Av1 => "av1enc",
     };
-    let missing = |what: &str| format!("GStreamer n'a pas {what} pour cette carte. Installez :\n    {INSTALL}");
-    let (post, _) = gpu.element("postproc").ok_or_else(|| missing("le convertisseur vidéo"))?;
-    let (enc, help) = gpu.element(kind).ok_or_else(|| missing(&format!("l'encodeur {}", o.codec.name())))?;
+    let missing = |what: &str| format!("{what} ne répond pas sur cette carte. Vérifiez que « mesa » et « libva » sont installés et à jour.");
+    inspect("pipewiresrc").ok_or("PipeWire manque ou est trop ancien : il faut la version 1.4 ou plus récente")?;
+    let (post, _) = gpu.element("postproc").ok_or_else(|| missing("Le convertisseur vidéo"))?;
+    let (enc, help) = gpu.element(kind).ok_or_else(|| missing(&format!("L'encodeur {}", o.codec.name())))?;
     let parse = match o.codec {
         Codec::H264 => "h264parse",
         Codec::Hevc => "h265parse",
@@ -230,7 +248,7 @@ impl Recorder {
     }
 
     fn start_with(o: &Options, gpu: &Gpu, label: &str, dmabuf: bool) -> Res<Recorder> {
-        let dir = home().join("videos");
+        let dir = videos();
         let _ = fs::create_dir_all(&dir);
         let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let path = dir.join(format!("{label}-{}-{}-{t}.mp4", o.codec.name(), quality_name(o.quality)));
@@ -242,15 +260,24 @@ impl Recorder {
         let spawned = args.and_then(|args| {
             let out = fs::File::create(&logs).map_err(|e| e.to_string())?;
             let err = out.try_clone().map_err(|e| e.to_string())?;
-            Command::new("gst-launch-1.0")
-                .args(["-e", "-v", "--no-position"])
+            let mut c = gst("gst-launch-1.0");
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                // Si Sillage plante, GStreamer reçoit l'ordre de terminer le fichier.
+                c.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGINT);
+                    Ok(())
+                });
+            }
+            c
+                .args(["-e", "-v", "--no-position", "--no-fault"])
                 .args(&args)
                 .env("LC_ALL", "C")
                 .stdin(Stdio::null())
                 .stdout(out)
                 .stderr(err)
                 .spawn()
-                .map_err(|_| format!("GStreamer n'est pas installé. Tapez :\n    {INSTALL}"))
+                .map_err(|_| "GStreamer n'est pas installé : utilisez l'AppImage, qui le contient".to_string())
         });
         unsafe { libc::close(fd) };
         let mut child = spawned?;
@@ -398,18 +425,26 @@ fn sound(freq: u32, times: u32) {
     }
 }
 
-fn diagnostic(o: &Options) -> Res<()> {
+/// Dossier « Vidéos » de l'utilisateur, sous-dossier Sillage.
+pub fn videos() -> PathBuf {
+    let out = Command::new("xdg-user-dir").arg("VIDEOS").output().ok();
+    let dir = out.map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim())).filter(|d| d.is_dir());
+    dir.unwrap_or_else(home).join("Sillage")
+}
+
+pub fn diagnostic(o: &Options) -> Res<()> {
     log!("\n=== Test du PC (Linux) ===");
     let os = read("/etc/os-release");
     let name = os.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("?").trim_matches('"').to_string();
     let env = |k: &str| std::env::var(k).unwrap_or_else(|_| "?".into());
     log!("Système : {name}, noyau {}, bureau {} ({})", read("/proc/sys/kernel/osrelease"), env("XDG_CURRENT_DESKTOP"), env("XDG_SESSION_TYPE"));
-    if let Ok(p) = Command::new("pacman").args(["-Q", "mesa", "gstreamer", "gst-plugin-va", "gst-plugin-pipewire", "pipewire", "mangohud"]).output() {
+    log!("Sillage {}{}", env!("CARGO_PKG_VERSION"), if std::env::var_os("APPIMAGE").is_some() { " (AppImage)" } else { "" });
+    if let Ok(p) = Command::new("pacman").args(["-Q", "mesa", "libva", "pipewire", "mangohud", "xdg-desktop-portal"]).output() {
         log!("Versions : {}", String::from_utf8_lossy(&p.stdout).trim().replace('\n', ", "));
     }
     let gpu = Gpu::find()?;
-    println!("Une fenêtre va vous demander quel écran partager : choisissez celui du jeu.");
-    println!("Bougez ensuite une fenêtre pendant le test : 4 secondes par essai.");
+    say!("Une fenêtre va vous demander quel écran partager : choisissez celui du jeu.");
+    say!("Bougez ensuite une fenêtre pendant le test : 4 secondes par essai.");
     let mut ok = 0;
     for codec in Codec::ALL {
         for fps in [60, 120] {
@@ -429,15 +464,18 @@ fn diagnostic(o: &Options) -> Res<()> {
     Ok(())
 }
 
-fn free_record(o: &Options) -> Res<()> {
+pub fn free_record(o: &Options) -> Res<()> {
     log!("\n=== Enregistrement : {} ===", o.describe());
     let gpu = Gpu::find()?;
-    let r = Recorder::start(o, &gpu, "jeu")?;
+    let mut r = Recorder::start(o, &gpu, "jeu")?;
     let name = r.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     sound(900, 1);
-    ask("Ça enregistre. Jouez, puis revenez ici et appuyez sur Entrée pour arrêter. ");
+    let how = wait_button("Ça enregistre. Jouez, puis revenez ici pour arrêter.", "Arrêter l'enregistrement", true, || r.alive());
+    if how == Wait::Stopped {
+        sound(300, 3);
+    }
     r.finish()?;
-    log!("  fichier : videos/{name}");
+    log!("  fichier : Sillage/{name}, dans votre dossier Vidéos");
     Ok(())
 }
 
@@ -479,25 +517,27 @@ fn measure_pass(dir: &Path, secs: u64) -> Res<(String, Fps)> {
     Ok((game, parse_csv(&fs::read_to_string(&file).map_err(|e| e.to_string())?)?))
 }
 
-fn measure(o: &Options, other: Option<&str>) -> Res<()> {
+pub fn measure(o: &Options, other: Option<&str>) -> Res<()> {
     // Pas à côté du programme : un espace dans le chemin casserait la ligne à coller dans Steam.
     let dir = PathBuf::from(std::env::var("HOME").map_err(|_| "dossier personnel inconnu")?).join(".cache/sillage");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if Command::new("mangohud").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
-        return Err(format!("MangoHud n'est pas installé. Tapez :\n    {INSTALL}"));
+        return Err(INSTALL_MANGOHUD.into());
     }
     let gpu = if other.is_none() { Some(Gpu::find()?) } else { None };
     log!("\n=== Mesure des FPS : {} ===", other.map_or_else(|| o.describe(), Into::into));
-    println!("1. Dans Steam : clic droit sur le jeu > Propriétés > Options de lancement, collez cette ligne :\n");
-    println!("MANGOHUD=1 MANGOHUD_CONFIG=no_display,control=sillage,log_interval=0,output_folder={} %command%\n", dir.display());
-    println!("   Rien ne s'affiche dans le jeu. Effacez la ligne quand vous avez fini.");
-    println!("2. Lancez le jeu et choisissez une scène qui se répète (stand de tir, replay, benchmark).");
+    say!("1. Dans Steam : clic droit sur le jeu > Propriétés > Options de lancement, collez cette ligne :\n");
+    let line = format!("MANGOHUD=1 MANGOHUD_CONFIG=no_display,control=sillage,log_interval=0,output_folder={} %command%", dir.display());
+    crate::ui::offer_copy(&line);
+    say!("{line}\n");
+    say!("   Rien ne s'affiche dans le jeu. Effacez la ligne quand vous avez fini.");
+    say!("2. Lancez le jeu et choisissez une scène qui se répète (stand de tir, replay, benchmark).");
     if let Some(n) = other {
-        println!("3. Lancez l'enregistrement avec {n} : même encodeur si possible, {} images/s.", o.fps);
+        say!("3. Lancez l'enregistrement avec {n} : même encodeur si possible, {} images/s.", o.fps);
     }
     let total = if other.is_some() { PASS_OTHER + 5 } else { 4 * (PASS + 6) };
-    println!("Durée : environ {} minutes. Un bip annonce le début, trois bips la fin.", (total + 59) / 60);
-    ask("Appuyez sur Entrée, puis retournez dans le jeu dans les 10 secondes. ");
+    say!("Durée : environ {} minutes. Un bip annonce le début, trois bips la fin.", (total + 59) / 60);
+    wait_button("Quand le jeu est prêt, démarrez puis retournez dedans dans les 10 secondes.", "Démarrer la mesure", false, || true);
     std::thread::sleep(Duration::from_secs(10));
     sound(900, 1);
     let mut lines: Vec<(&str, Fps)> = vec![];
@@ -531,11 +571,18 @@ fn measure(o: &Options, other: Option<&str>) -> Res<()> {
 
 pub fn main() {
     let mut o = Options::load();
-    if std::env::args().nth(1).as_deref() == Some("test") {
-        if let Err(e) = diagnostic(&o) {
-            log!("ÉCHEC : {e}");
+    match std::env::args().nth(1).as_deref() {
+        Some("test") => {
+            if let Err(e) = diagnostic(&o) {
+                log!("ÉCHEC : {e}");
+            }
+            return;
         }
-        return;
+        Some("menu") => {}
+        _ => match crate::ui::run() {
+            Ok(()) => return,
+            Err(e) => println!("La fenêtre ne s'ouvre pas ({e}), voici le menu."),
+        },
     }
     loop {
         println!("\nSillage, version d’essai (sans le son) - {}", o.describe());

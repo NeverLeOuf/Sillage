@@ -19,6 +19,8 @@ mod capture;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod ui;
 
 #[cfg(test)]
 mod tests;
@@ -29,9 +31,20 @@ macro_rules! log {
     ($($a:tt)*) => { $crate::log_line(&format!($($a)*)) };
 }
 
+/// Affiche une ligne, dans le terminal et dans la fenêtre s'il y en a une.
+#[macro_export]
+macro_rules! say {
+    ($($a:tt)*) => {{
+        let line = format!($($a)*);
+        println!("{line}");
+        #[cfg(target_os = "linux")]
+        $crate::ui::push(&line);
+    }};
+}
+
 pub fn log_line(s: &str) {
     use std::io::Write;
-    println!("{s}");
+    crate::say!("{s}");
     if cfg!(test) {
         return;
     }
@@ -40,8 +53,17 @@ pub fn log_line(s: &str) {
     }
 }
 
-/// Dossier du programme.
+/// Dossier du programme ; une AppImage ne peut pas écrire à côté d'elle-même.
 pub fn home() -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPIMAGE").is_some() {
+        let base = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from);
+        let base = base.or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+        if let Some(d) = base.map(|b| b.join("sillage")) {
+            let _ = std::fs::create_dir_all(&d);
+            return d;
+        }
+    }
     std::env::current_exe().ok().and_then(|p| p.parent().map(Into::into)).unwrap_or_default()
 }
 

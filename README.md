@@ -2,7 +2,7 @@
 
 Un enregistreur de jeu léger pour Linux et Windows, pensé pour les joueurs qui ne veulent pas perdre de FPS.
 
-> **Version d'essai.** Elle fonctionne dans un terminal et n'enregistre pas encore le son. Elle demande une carte AMD et n'a pas encore été essayée sur une vraie carte. Les objectifs ci-dessous restent à prouver.
+> **Version d'essai.** Elle n'enregistre pas encore le son. Elle demande une carte AMD et n'a pas encore été essayée sur une vraie carte. Les objectifs ci-dessous restent à prouver.
 
 ## Objectifs
 
@@ -15,15 +15,13 @@ Un enregistreur de jeu léger pour Linux et Windows, pensé pour les joueurs qui
 
 Prenez le fichier de votre système dans les [releases](https://github.com/NeverLeOuf/Sillage/releases).
 
-### Linux (CachyOS, Arch)
+### Linux
 
-```sh
-sudo pacman -S --needed gst-plugins-good gst-plugins-bad gst-plugin-va gst-plugin-pipewire mangohud
-tar xf sillage-linux-v*.tar.gz -C ~
-~/sillage-linux/sillage test
-```
+1. Téléchargez `Sillage-v*-x86_64.AppImage` et ouvrez-le avec votre gestionnaire d'AppImage. Vous pouvez aussi le rendre exécutable (clic droit, Propriétés) puis double-cliquer dessus.
+2. Cliquez sur **1. Tester mon PC** et choisissez l'écran du jeu dans la fenêtre qui s'ouvre.
+3. Si le test réussit, cliquez sur **2. Enregistrer**. Les vidéos vont dans le dossier `Sillage` de vos Vidéos.
 
-Choisissez l'écran du jeu dans la fenêtre qui s'ouvre. Lancez ensuite `~/sillage-linux/sillage` pour ouvrir le menu.
+GStreamer est inclus. Il faut un bureau avec PipeWire 1.4 ou plus récent et le partage d'écran (KDE Plasma, GNOME, Hyprland...), ce que CachyOS à jour fournit. Seule la mesure des FPS demande un paquet en plus : `mangohud`.
 
 ### Windows
 
@@ -42,6 +40,7 @@ La compatibilité avec les anti-cheats n'a pas été vérifiée. Commencez par u
 
 | Fichier | Rôle |
 | --- | --- |
+| `src/ui.rs` | Fenêtre de la version Linux |
 | `src/linux.rs` | Capture par le portail du bureau et PipeWire, encodage par GStreamer et VA-API |
 | `src/capture.rs`, `src/amf.rs`, `src/app.rs` | Capture Windows Graphics Capture, encodage par AMD AMF, menu Windows |
 | `src/bits.rs`, `src/mp4.rs` | Lecture des flux vidéo et écriture du MP4 sous Windows |
@@ -49,10 +48,10 @@ La compatibilité avec les anti-cheats n'a pas été vérifiée. Commencez par u
 
 ```sh
 tests/flux.sh && cargo test   # demande ffmpeg
-./release.sh sortie           # construit les fichiers Linux et Windows (mingw-w64 et musl)
+./release.sh sortie           # construit l'AppImage et le fichier Windows
 ```
 
-`tests/linux.sh` essaie toute la chaîne Linux sans carte AMD. `mock/mock.c` est un faux pilote AMF pour les tests Windows sous Wine.
+`appimage/` compile les composants embarqués et assemble l'AppImage. `tests/linux.sh` essaie toute la chaîne Linux sans carte AMD. `mock/mock.c` est un faux pilote AMF pour les tests Windows sous Wine.
 
 **Publier une version :** changez le numéro dans `Cargo.toml`, ajoutez `notes/vX.Y.Z.md`, puis envoyez sur `main`. GitHub publie alors les fichiers Linux et Windows ensemble.
 

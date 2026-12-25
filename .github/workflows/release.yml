@@ -1,5 +1,5 @@
 # Teste chaque envoi. Sur main, si le numéro de version de Cargo.toml est nouveau,
-# publie une release avec le fichier Linux et le fichier Windows.
+# publie une release avec l'AppImage Linux et le fichier Windows.
 name: Tests et release
 on:
   push:
@@ -34,11 +34,17 @@ jobs:
           echo "v=$v" >> "$GITHUB_OUTPUT"
           if gh release view "$v" >/dev/null 2>&1; then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
       - if: steps.version.outputs.new == 'true'
+        uses: actions/cache@v4
+        with:
+          path: target/composants/prefixe
+          key: composants-${{ hashFiles('appimage/composants.sh') }}
+      - if: steps.version.outputs.new == 'true'
         env:
           V: ${{ steps.version.outputs.v }}
         run: |
-          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 musl-tools
-          rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64 python3-venv ninja-build flex bison squashfs-tools \
+            libglib2.0-dev liborc-0.4-dev libva-dev libdrm-dev libgudev-1.0-dev libpipewire-0.3-dev libdbus-1-dev
+          rustup target add x86_64-pc-windows-gnu
           ./release.sh sortie
           (cd "sortie/$V" && sha256sum * > SHA256SUMS.txt)
           notes="notes/$V.md"; [ -f "$notes" ] || { echo "Il manque $notes"; exit 1; }
