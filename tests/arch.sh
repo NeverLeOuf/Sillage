@@ -1,21 +1,12 @@
 #!/bin/bash
-# Essaie les AppImages sur un Arch à jour (le système des utilisateurs de CachyOS), dans un conteneur.
-# Usage : tests/arch.sh <AppImage livrée> <AppImage d'essai>
+# Vérifie que l'AppImage se lance sur un Arch à jour (le système de base de CachyOS), dans un conteneur.
+# Les bibliothèques du système y sont plus récentes que celles d'Ubuntu, où elle est construite.
+# L'image et le son ne se testent pas ici : PipeWire ne fait rien circuler dans ce conteneur.
+# Usage : tests/arch.sh <AppImage>
 set -eo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
-export APPIMAGE_EXTRACT_AND_RUN=1 PY=/usr/bin/python3 WPC=/usr/share/wireplumber HOME=$(mktemp -d)
-pacman -Q glib2 pipewire wireplumber mesa libva gstreamer
-echo "== AppImage livrée : toutes ses bibliothèques se chargent =="
-MOTEUR=1 FAUX_ECRAN= XDG_RUNTIME_DIR=$(mktemp -d) dbus-run-session "$1" essai 2>&1 | tee /tmp/livree.txt
-# Sans carte AMD ni bureau, elle doit aller jusqu'à la recherche de la carte.
-grep -q "aucune carte AMD" /tmp/livree.txt
-! grep -iE "symbol|cannot open shared|Failed to load|manque ou est trop ancien" /tmp/livree.txt
-echo "== AppImage d'essai : enregistrement et clip complets =="
-dbus-run-session "$here/moteur.sh" "$2" codec=av1 clip=15 fenetre clips enregistrer 5 clip arreter 1 2>&1 | grep -v Svt
-n=0
-while read -r f; do
-    ffprobe -v error -count_frames -show_entries stream=codec_name,nb_read_frames,duration -of compact "$f" | tee /tmp/flux.txt
-    [ "$(grep -c codec_name=aac /tmp/flux.txt)" = 4 ] && [ "$(sed -n 's/.*av1.*nb_read_frames=//p' /tmp/flux.txt)" -gt 200 ]
-    n=$((n + 1))
-done < <(find / -name '*.mp4' -path '*Sillage*' 2>/dev/null)
-[ $n = 2 ] && echo "Arch : tout est bon"
+export APPIMAGE_EXTRACT_AND_RUN=1 HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d)
+pacman -Q glib2 pipewire mesa libva
+dbus-run-session "$1" essai 2>&1 | tee /tmp/lancement.txt
+# Sans carte AMD, elle doit aller jusqu'à la recherche de la carte.
+grep -q "aucune carte AMD" /tmp/lancement.txt
+! grep -iE "symbol|cannot open shared|Failed to load|trop ancien" /tmp/lancement.txt
