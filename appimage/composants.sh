@@ -25,6 +25,6 @@ cat > "$P/SOURCES.txt" <<F
 Sources des composants libres inclus, compilés sans modification :
 GStreamer $GST (LGPL 2.1) : https://github.com/GStreamer/gstreamer/tree/$GST
 PipeWire $PW (MIT) : https://github.com/PipeWire/pipewire/tree/$PW
-GLib, libffi, PCRE2 et Orc : paquets sources d'Ubuntu 24.04, https://packages.ubuntu.com/noble/
+Orc : paquet source d'Ubuntu 24.04, https://packages.ubuntu.com/noble/
 F
 touch "$P/fini-$GST-$PW"

@@ -3,7 +3,7 @@
 name: Tests et release
 on:
   push:
-    branches: [main]
+    branches: [main, 'essai-*']
   pull_request:
 permissions:
   contents: read
@@ -19,9 +19,48 @@ jobs:
       - run: tests/flux.sh
       - run: cargo test --locked
       - run: cargo check --locked --tests --target x86_64-pc-windows-gnu
+  # L'AppImage est construite sur Ubuntu mais doit marcher sur un Arch à jour.
+  appimage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: target/composants
+          key: essai-${{ hashFiles('appimage/composants.sh') }}
+      - run: |
+          sudo apt-get update && sudo apt-get install -y clang python3-venv ninja-build flex bison squashfs-tools libsvtav1enc-dev \
+            libglib2.0-dev liborc-0.4-dev libva-dev libdrm-dev libgudev-1.0-dev libpipewire-0.3-dev libdbus-1-dev
+          ESSAI=1 appimage/composants.sh target/composants
+          export PKG_CONFIG_PATH=$PWD/target/composants/prefixe/lib/pkgconfig
+          cargo build --locked && cargo build --locked --release
+          unset PKG_CONFIG_PATH
+          appimage/construire.sh target/release/sillage target/composants paquets/livree.AppImage
+          ESSAI=1 appimage/construire.sh target/debug/sillage target/composants paquets/essai.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paquets
+          path: paquets
+  arch:
+    needs: appimage
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: paquets
+          path: paquets
+      - run: |
+          pacman -Syu --noconfirm --needed pipewire wireplumber gst-plugin-pipewire gst-plugins-base mesa libva dbus ffmpeg \
+            gcc pkgconf python-dbus python-gobject procps-ng
+          chmod +x paquets/*
+          tests/arch.sh paquets/livree.AppImage paquets/essai.AppImage
+      - if: failure()
+        run: tail -n 40 /tmp/pw.log /tmp/wp.log /tmp/portail.log
   release:
-    if: github.event_name == 'push'
-    needs: tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [tests, arch]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
