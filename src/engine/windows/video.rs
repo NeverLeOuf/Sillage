@@ -33,7 +33,6 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
 /// Images NV12 en rotation. Chaque encodeur peut en garder plusieurs en attente.
 const RING: usize = 14;
@@ -214,14 +213,18 @@ impl Drop for Grab {
 }
 
 impl Grab {
-    unsafe fn open(target: Target) -> Res<Grab> {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    /// `video` : la carte devra aussi convertir les images pour un encodeur.
+    unsafe fn open(target: Target, video: bool) -> Res<Grab> {
+        super::com();
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return Err("la capture Windows (Graphics Capture) n'est pas disponible sur ce PC".into());
         }
         let adapter = adapter_for(target.monitor())?;
         let (mut dev, mut ctx) = (None, None);
-        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if video {
+            flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        }
         D3D11CreateDevice(
             &adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), flags, None,
             D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx),
@@ -276,7 +279,7 @@ unsafe fn texture(f: &Direct3D11CaptureFrame) -> Res<ID3D11Texture2D> {
 pub fn thumbnail(target: Target) -> Res<Thumbnail> {
     // Sur un autre fil : l'appelant garde son propre mode COM.
     std::thread::spawn(move || unsafe {
-        let g = Grab::open(target)?;
+        let g = Grab::open(target, false)?;
         g.session.StartCapture().ctx("Capture")?;
         let limit = Instant::now() + Duration::from_secs(2);
         let frame = loop {
@@ -431,7 +434,7 @@ impl Drop for Capture {
 type Ready = Option<mpsc::Sender<Res<(Info, ID3D11Device)>>>;
 
 unsafe fn run(target: Target, fps: u32, lanes: &Mutex<Vec<Arc<Lane>>>, stop: &AtomicBool, ready: &mut Ready) -> Res<()> {
-    let mut g = Grab::open(target)?;
+    let mut g = Grab::open(target, true)?;
     // La taille est fixée ici. Si la fenêtre change ensuite, l'image est mise à l'échelle : un
     // fichier vidéo ne peut pas changer de taille en route.
     let (w, h) = (g.size.Width as u32 & !1, g.size.Height as u32 & !1);

@@ -12,7 +12,7 @@ use windows::core::{implement, Interface, Ref, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::CreateEventW;
@@ -63,9 +63,7 @@ impl Drop for Sound {
 }
 
 fn run(sink: Sink, stop: &AtomicBool, failed: impl Fn(String)) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    super::com();
     let mut ears: [Option<Ear>; 3] = Default::default();
     // `None` : pas encore regardé. `Some(0)` : aucune application vocale.
     let mut voice: Option<u32> = None;

@@ -5,7 +5,7 @@ use crate::engine::audio::{BLOCK, RATE};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 /// Encodeur AAC-LC stéréo.
 pub struct Aac {
@@ -28,7 +28,7 @@ impl Aac {
     }
 
     unsafe fn open(bits_per_second: u32) -> Res<Aac> {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        super::com();
         MFStartup(MF_VERSION, MFSTARTUP_LITE).ctx("Media Foundation")?;
         let enc: IMFTransform = CoCreateInstance(&AACMFTEncoder, None, CLSCTX_INPROC_SERVER).ctx("encodeur son de Windows")?;
         let kind = |format: &windows::core::GUID, bytes: u32| -> windows::core::Result<IMFMediaType> {

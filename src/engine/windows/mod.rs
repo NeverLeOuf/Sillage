@@ -14,8 +14,10 @@ use super::api::{Choice, SourceKind, Thumbnail};
 use super::core::SavedSource;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::Once;
 use target::Target;
 use windows::Win32::Foundation::FILETIME;
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Console::SetConsoleOutputCP;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, CREATE_NO_WINDOW};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -34,8 +36,18 @@ impl<T> Ctx<T> for windows::core::Result<T> {
     }
 }
 
+/// Garde COM ouvert, en mode multifil, jusqu'à la fin du programme. Sans cela, Windows le ferme avec
+/// le dernier fil qui s'en sert, et les objets gardés en mémoire pointent dans le vide.
+fn com() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        let _ = CoIncrementMTAUsage();
+    });
+}
+
 /// Réglages du programme à faire avant tout le reste.
 pub fn prepare() {
+    com();
     unsafe {
         let _ = SetConsoleOutputCP(65001);
         // Sans cela, Windows donnerait des tailles de fenêtre fausses sur un écran agrandi.
@@ -59,7 +71,8 @@ pub fn take(id: u64) -> Res<(SavedSource, Option<Thumbnail>)> {
 
 fn keep(t: Target) -> Res<(SavedSource, Option<Thumbnail>)> {
     // Une image manquante n'empêche pas d'enregistrer.
-    Ok((SavedSource { kind: t.kind(), token: Some(t.token()) }, video::thumbnail(t).ok()))
+    let image = video::thumbnail(t).inspect_err(|e| crate::log!("pas d'aperçu : {e}")).ok();
+    Ok((SavedSource { kind: t.kind(), token: Some(t.token()) }, image))
 }
 
 pub fn open(saved: &mut SavedSource, fps: u32, _: impl FnMut(String), failed: impl Fn(String) + Clone + Send + 'static) -> Res<video::Capture> {
