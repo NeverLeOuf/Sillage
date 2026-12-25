@@ -14,6 +14,8 @@ unset LD_LIBRARY_PATH
 # Encodeur logiciel des essais, et PipeWire si celui du système est trop ancien.
 [ -z "${ESSAI:-}" ] || cp -L $S/libSvtAv1Enc.so.1 $U/lib/
 [ -z "${PW_INCLUS:-}" ] || cp -L $2/pw-*/b/src/pipewire/libpipewire-0.3.so.0 $U/lib/
+# Chaque bibliothèque cherche d'abord ses voisines de l'AppImage, jamais celles du dossier de compilation.
+patchelf --set-rpath '$ORIGIN' $U/lib/*.so*; patchelf --set-rpath '$ORIGIN/..' $U/lib/gstreamer-1.0/*.so
 # libva, libdrm et libpipewire viennent du système : ils doivent correspondre à son pilote et à son bureau.
 # GLib aussi : ses bibliothèques (glib, gobject, gio...) doivent toutes avoir la même version, et une GLib
 # plus récente que celle de la compilation convient toujours.
