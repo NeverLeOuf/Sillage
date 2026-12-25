@@ -1,0 +1,14 @@
+name: Trace Arch
+on: {push: {branches: [essai-arch]}}
+permissions: {contents: read, actions: read}
+jobs:
+  arch:
+    runs-on: ubuntu-24.04
+    container: {image: "archlinux:latest", options: "--init --cap-add SYS_PTRACE"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: paquets, path: paquets, run-id: 51858222686, github-token: "${{ github.token }}"}
+      - run: |
+          pacman -Syu --noconfirm --needed pipewire wireplumber gst-plugin-pipewire gst-plugins-base mesa libva dbus ffmpeg gcc pkgconf python-dbus python-gobject procps-ng gdb >/dev/null
+          chmod +x paquets/* tests/trace.sh; tests/trace.sh
