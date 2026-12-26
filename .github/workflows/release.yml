@@ -38,6 +38,7 @@ jobs:
       - run: cargo test --locked audio_video_sync
       - run: cargo test --locked compose_scene -- --nocapture
       - run: cargo test --locked key_names
+      - run: cargo test --locked lossless_cut
       - run: cargo test --locked windows_pc -- --ignored --nocapture
       - uses: actions/upload-artifact@v4
         with:

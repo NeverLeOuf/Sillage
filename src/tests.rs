@@ -116,6 +116,11 @@ fn driver_version_line() {
 /// Son et image restent calés : un bip et une image clé au même instant, dans le fichier et dans un clip.
 #[test]
 fn audio_video_sync() {
+    write_sync_videos("son", "clip");
+}
+
+/// Écrit une vidéo avec un bip à 1,000 s, puis un clip tiré des mêmes images.
+fn write_sync_videos(full: &str, clip: &str) {
     use crate::engine::{api::*, audio::*, output::*};
     use std::sync::Arc;
     let dir = std::env::var("STREAMS").unwrap_or("/tmp/s".into());
@@ -143,11 +148,11 @@ fn audio_video_sync() {
     packets.sort_by_key(|p| match p { Packet::Video(v) => v.pts, Packet::Audio(b) => b.pts + 150_000_000 });
     let f = Format { codec: Codec::H264, width: 1920, height: 1080, fps: 60, audio: tracks.describe() };
     assert_eq!(f.audio.len(), 4);
-    write_clip(format!("{dir}/son.mp4").as_ref(), &f, &packets, &[]).unwrap();
+    write_clip(format!("{dir}/{full}.mp4").as_ref(), &f, &packets, &[]).unwrap();
     let mut r = ReplayBuffer::new(1);
     packets.iter().for_each(|p| r.push(p));
     assert!((1.0..3.1).contains(&r.seconds()) || r.seconds() == 1.0, "{}", r.seconds());
-    write_clip(format!("{dir}/clip.mp4").as_ref(), &f, &r.snapshot(), &[]).unwrap();
+    write_clip(format!("{dir}/{clip}.mp4").as_ref(), &f, &r.snapshot(), &[]).unwrap();
 }
 
 /// Envoie chaque format à un vrai serveur RTMP (ffmpeg) et vérifie que toutes les images arrivent.
@@ -355,11 +360,10 @@ fn only_our_files_can_be_erased() {
 #[test]
 fn lossless_cut() {
     let dir = std::env::var("STREAMS").unwrap_or("/tmp/s".into());
-    for name in ["son", "clip"] {
+    // Ses propres fichiers : les autres essais écrivent les leurs en même temps.
+    write_sync_videos("a-couper", "a-couper-clip");
+    for name in ["a-couper", "a-couper-clip"] {
         let from = format!("{dir}/{name}.mp4");
-        if std::fs::metadata(&from).is_err() {
-            continue;
-        }
         let to = format!("{dir}/{name}-coupe.mp4");
         crate::cut::cut(from.as_ref(), to.as_ref(), 0.0, 1.0).unwrap();
         // Couper une coupe marche aussi : le fichier produit est lu en entier.

@@ -1,18 +1,13 @@
-SILLAGE - VERSION D’ESSAI (WINDOWS)
-
-Il enregistre l'écran avec la puce vidéo AMD et mesure la perte de FPS.
-Pas de son pour l'instant, cartes AMD seulement, écran HDR non géré.
+SILLAGE - VERSION D'ESSAI POUR WINDOWS 10 ET 11, CARTES AMD
 
 1. Dézippez le dossier, puis lancez sillage.exe.
    Windows peut afficher un avertissement, car le programme n'est pas signé.
-2. Choix 1 : test du PC, 30 secondes, sans jeu.
-3. Choix 3 : perte de FPS. Il faut d'abord télécharger PresentMon (version console, x64) sur
-   https://github.com/GameTechDev/PresentMon/releases
-   et le mettre à côté de sillage.exe. Windows demandera les droits administrateur.
-4. Choix 4 : la même mesure pendant qu'un autre logiciel enregistre (OBS, AMD ReLive ou Xbox Game Bar).
+2. Choisissez une fenêtre ou un écran. L'image apparaît.
+3. Cliquez sur Enregistrer. Les vidéos vont dans le dossier Sillage de vos Vidéos.
+4. Activez « Derniers instants » pour garder un clip après coup, avec Alt+F10.
 
-rapport.txt contient les résultats : nom de la carte, version du pilote et de Windows, nom des jeux mesurés, FPS.
-Les vidéos sont dans le dossier « videos ».
+Si quelque chose ne marche pas, lancez le test du PC dans les réglages et copiez son résultat dans une
+issue : https://github.com/NeverLeOuf/Sillage/issues
 
-Le programme ne s'injecte pas dans le jeu. Commencez quand même par un jeu solo ou un mode
-d'entraînement, jamais par une partie classée.
+Rien n'est injecté dans le jeu. La compatibilité avec les anti-cheats n'a pas été vérifiée : commencez
+par un jeu solo ou un mode d'entraînement, jamais par une partie classée.

@@ -1,58 +1,69 @@
 # Sillage
 
-Un enregistreur de jeu léger pour Linux et Windows, pensé pour les joueurs qui ne veulent pas perdre de FPS.
+Enregistrer, garder un clip et streamer ses jeux, sous Linux et Windows, en coûtant le moins de FPS possible.
 
-> **Version d'essai.** Elle n'enregistre pas encore le son. Elle demande une carte AMD. Le premier essai réel, sous Linux et KDE, a réussi à 60 images/s ; la version Windows n'a pas encore été essayée sur une vraie carte. Les objectifs ci-dessous restent à prouver.
+> **Version d'essai, pour cartes AMD.** Sillage n'a pas encore été confirmé sur une vraie carte dans cette version : il a été essayé sur des PC simulés. Vos retours comptent, voir [Signaler un problème](#signaler-un-problème).
 
-## Objectifs
+## Ce qu'il fait
 
-- 3 % de FPS perdus au maximum pendant l'enregistrement.
-- Des réglages simples : quatre niveaux de qualité, dont un recommandé.
-- AV1, HEVC ou H.264, encodés par la carte graphique.
-- Aucune injection dans le jeu, aucun overlay, ni compte, ni pub.
+- **Aperçu en direct** de ce qui sera filmé : une fenêtre ou un écran.
+- **Enregistrement** en AV1, HEVC ou H.264, encodé par la carte graphique, de 24 à 240 images/s, avec pause et repères.
+- **Clips** : garde les 15 à 300 dernières secondes en mémoire et les écrit quand vous appuyez sur une touche.
+- **Direct** vers Twitch, YouTube, Kick ou une adresse RTMP. Un essai Twitch vérifie la connexion sans passer en direct.
+- **Son** : jeu, micro et Discord réglables et enregistrés sur des pistes séparées, réduction du bruit, appuyer pour parler.
+- **Scènes** : caméra, image et texte par-dessus le jeu.
+- **Vidéos** : coupe sans perte de qualité, limite de place facultative.
+
+Rien n'est injecté dans le jeu. Pas d'overlay, de compte ni de publicité.
 
 ## Installer
 
 Prenez le fichier de votre système dans les [releases](https://github.com/NeverLeOuf/Sillage/releases).
 
-### Linux
+**Linux.** Ouvrez `Sillage-v*-x86_64.AppImage` avec votre gestionnaire d'AppImage, ou rendez-la exécutable (clic droit, Propriétés) puis double-cliquez dessus. Il faut un système à jour avec PipeWire 1.4 ou plus récent et un bureau qui sait partager l'écran, comme KDE Plasma.
 
-1. Téléchargez `Sillage-v*-x86_64.AppImage` et ouvrez-le avec votre gestionnaire d'AppImage. Vous pouvez aussi le rendre exécutable (clic droit, Propriétés) puis double-cliquer dessus.
-2. Cliquez sur **1. Tester mon PC** et choisissez l'écran du jeu dans la fenêtre qui s'ouvre.
-3. Si le test réussit, cliquez sur **2. Enregistrer**. Les vidéos vont dans le dossier `Sillage` de vos Vidéos.
+**Windows 10 ou 11.** Dézippez le fichier et lancez `sillage.exe`. Windows peut afficher un avertissement, car le programme n'est pas signé.
 
-GStreamer est inclus. Il faut un bureau avec PipeWire 1.4 ou plus récent et le partage d'écran (KDE Plasma, GNOME, Hyprland...), ce que CachyOS à jour fournit. Seule la mesure des FPS demande un paquet en plus : `mangohud`.
+## Premiers pas
 
-### Windows
+1. Choisissez une fenêtre ou un écran. L'image apparaît.
+2. Cliquez sur **Enregistrer**. Les vidéos vont dans le dossier `Sillage` de vos Vidéos.
+3. Activez **Derniers instants** pour pouvoir garder un clip après coup, avec Alt+F10.
 
-Dézippez le fichier, lancez `sillage.exe` et tapez `1` pour tester le PC. Windows peut afficher un avertissement, car le programme n'est pas signé. Pour mesurer les FPS, mettez [PresentMon](https://github.com/GameTechDev/PresentMon/releases) (version console x64) à côté de `sillage.exe`.
+Sous Windows, les touches se changent dans Sillage. Sous Linux, elles se changent dans les réglages de raccourcis du bureau. Si le bureau ne les gère pas, associez une touche à la commande `sillage clip` ; `enregistrer`, `pause`, `repere`, `photo`, `stream`, `scene` et `micro` existent aussi.
 
 La compatibilité avec les anti-cheats n'a pas été vérifiée. Commencez par un jeu solo ou un mode d'entraînement.
 
-## Suite prévue
+## Bon à savoir
 
-1. **Essai et mesures** (en cours) : comparer la perte de FPS à celle d'OBS et des outils existants.
-2. **Enregistreur** : son du jeu, micro et Discord sur des pistes séparées, clip en une touche, alerte si l'enregistrement s'arrête.
-3. **Streaming** vers Twitch et YouTube.
-4. **Finitions** : interface, cartes NVIDIA et Intel, installateur.
+- Une scène avec plusieurs calques demande un peu plus de travail à la carte que le jeu seul.
+- Une vidéo reste lisible même si le PC s'arrête pendant l'enregistrement.
+- La limite de place efface définitivement les plus anciennes vidéos de Sillage. Elle est désactivée au départ.
+- La clé de stream reste sur votre PC, dans un fichier de votre dossier personnel.
+
+## Signaler un problème
+
+Lancez le test du PC dans les réglages, puis copiez son résultat dans une [issue](https://github.com/NeverLeOuf/Sillage/issues). Vérifiez qu'il ne contient rien de personnel.
 
 ## Développer
 
-| Fichier | Rôle |
+| Dossier | Rôle |
 | --- | --- |
-| `src/ui.rs` | Fenêtre de la version Linux |
-| `src/linux.rs` | Capture par le portail du bureau et PipeWire, encodage par GStreamer et VA-API |
-| `src/capture.rs`, `src/amf.rs`, `src/app.rs` | Capture Windows Graphics Capture, encodage par AMD AMF, menu Windows |
-| `src/bits.rs`, `src/mp4.rs` | Lecture des flux vidéo et écriture du MP4 sous Windows |
-| `src/bench.rs`, `src/common.rs` | Calcul des FPS, réglages et résultats |
+| `src/ui/` | La fenêtre (egui) |
+| `src/engine/api.rs` | Le contrat entre la fenêtre et le moteur |
+| `src/engine/` | Moteur commun : enregistrement, clips, direct, mélange du son, scènes |
+| `src/engine/linux/` | Portail du bureau, PipeWire, GStreamer et VA-API |
+| `src/engine/windows/` | Windows Graphics Capture, AMD AMF, WASAPI, Direct2D |
+| `src/mp4.rs`, `src/cut.rs`, `src/bits.rs` | Écriture et coupe des MP4, lecture des flux vidéo |
 
 ```sh
-tests/flux.sh && cargo test   # demande ffmpeg
-./release.sh sortie           # construit l'AppImage et le fichier Windows
+tests/flux.sh && cargo test                                          # demande ffmpeg
+CAMERA=jpeg dbus-run-session tests/moteur.sh tests/fenetre.sh        # vraie fenêtre sur un PC simulé
+./release.sh sortie                                                  # AppImage et programme Windows
 ```
 
-`appimage/` compile les composants embarqués et assemble l'AppImage. `tests/faux_kwin.c` imite la négociation du format avec KDE. `tests/linux.sh` essaie toute la chaîne Linux sans carte AMD. `mock/mock.c` est un faux pilote AMF pour les tests Windows sous Wine.
+`tests/moteur.sh` simule le bureau, le son, la caméra et l'encodeur, sans carte AMD. `mock/mock.c` est un faux pilote AMF pour Wine. GitHub lance aussi l'AppImage sur un Arch à jour et essaie le programme sur Windows.
 
 **Publier une version :** changez le numéro dans `Cargo.toml`, ajoutez `notes/vX.Y.Z.md`, puis envoyez sur `main`. GitHub publie alors les fichiers Linux et Windows ensemble.
 
-`src/amf_sys.rs` est généré à partir des en-têtes AMF d'AMD, sous licence MIT (voir `LICENCE-AMF.txt`).
+`src/engine/windows/amf_sys.rs` est généré à partir des en-têtes AMF d'AMD, sous licence MIT (voir `LICENCE-AMF.txt`). La police DejaVu Sans, utilisée pour les textes des scènes, a sa licence dans `assets/`.
