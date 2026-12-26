@@ -8,7 +8,6 @@ use crate::engine::video::copy;
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
-use gstreamer_video::prelude::*;
 use gstreamer_video::{VideoConverter, VideoFormat, VideoFrame, VideoFrameRef, VideoInfo};
 
 pub struct Source {

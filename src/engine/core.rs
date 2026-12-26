@@ -31,6 +31,7 @@ pub enum Msg {
     SoundLost(String),
     ClipSaved(Res<PathBuf>),
     ImageSaved(Res<PathBuf>),
+    Exported(Res<PathBuf>),
     Keys(platform::Keys),
     Pressed(Action, bool),
     /// Ordre venu d'un autre lancement de Sillage.
@@ -193,6 +194,8 @@ struct Core {
     keys: platform::Shortcuts,
     /// La touche « parler » est enfoncée.
     talking: bool,
+    /// Stream d'essai, que personne ne voit.
+    testing: bool,
     /// Dernière mesure : quand, processeur, circuit vidéo, images.
     usage: Option<(Instant, f64, Option<f64>, u64)>,
 }
@@ -220,7 +223,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let preview: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
     let engine = Engine { tx: tx.clone(), state: state.clone(), preview: preview.clone(), thread: Default::default() };
     let thread = std::thread::Builder::new().name("moteur".into()).spawn(move || {
-        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source, watch: false, preview, keys, talking: false, usage: None };
+        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source, watch: false, preview, keys, talking: false, testing: false, usage: None };
         let mut next = Instant::now();
         loop {
             let wait = if c.session.is_some() { Duration::from_millis(100) } else { Duration::from_secs(5) };
@@ -265,6 +268,17 @@ fn save(name: &str, v: &impl Serialize) -> Res<()> {
         std::fs::rename(&part, &path)
     };
     write().map_err(|e| format!("réglages non enregistrés : {e}"))
+}
+
+/// Date contenue dans un nom donné par Sillage (« Clip 2026-12-25 21-46-03.mp4 »), sinon `None`.
+pub fn video_stamp(name: &str) -> Option<&str> {
+    let s = name.strip_suffix(".mp4")?;
+    let s = s.strip_prefix("Sillage ").or(s.strip_prefix("Clip "))?;
+    let stamp = s.get(..19)?;
+    let shape = stamp.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect::<String>() == "0000-00-00 00-00-00";
+    let rest = &s[19..];
+    let copy = rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')')).is_some_and(|n| n.parse::<u32>().is_ok());
+    (shape && (rest.is_empty() || copy)).then_some(stamp)
 }
 
 fn listen(s: &Settings) -> Listen {
@@ -322,7 +336,12 @@ impl Core {
                 self.alert(Level::Warning, format!("{e}. La vidéo continue sans le son."));
                 Ok(())
             }
+            Msg::Exported(r) => {
+                self.edit(|s| s.exporting = false);
+                r.map(|p| self.edit(|s| s.last_export = Some(p)))
+            }
             Msg::ClipSaved(r) => r.map(|p| {
+                self.make_room(&p);
                 desktop::beep(1200, 1);
                 self.edit(|s| s.last_clip = Some(p));
             }),
@@ -542,7 +561,30 @@ impl Core {
             }
             Command::SaveClip(n) => self.save_clip(n),
             Command::Check => self.check(),
-            Command::StartStream => self.start_stream().inspect_err(|_| {
+            Command::Cut { path, start, end } => {
+                let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let free = |n: u32| path.with_file_name(if n < 2 { format!("{stem} (coupé).mp4") } else { format!("{stem} (coupé {n}).mp4") });
+                let to = (1..).map(free).find(|p| !p.exists()).ok_or("coupe impossible")?;
+                self.edit(|s| s.exporting = true);
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::Exported(crate::cut::cut(&path, &to, start, end).map(|_| to)));
+                });
+                Ok(())
+            }
+            Command::TestStream => {
+                if self.settings().service != Service::Twitch {
+                    return Err("seul Twitch permet un essai sans passer en direct".into());
+                }
+                if self.hub.lock().unwrap().live.is_some() {
+                    return Err("arrêtez d'abord le stream".into());
+                }
+                self.start_stream(true).inspect_err(|_| self.release())?;
+                self.testing = true;
+                self.edit(|s| s.stream_test = Some(StreamTest { running: true, ..Default::default() }));
+                Ok(())
+            }
+            Command::StartStream => self.start_stream(false).inspect_err(|_| {
                 self.edit(|s| s.stream = None);
                 self.release();
             }),
@@ -753,9 +795,18 @@ impl Core {
         let (n, tx) = (self.number, self.tx.clone());
         let stage = (!plain(&set.scenes)).then(Stage::default);
         let shape = Shape { fps: set.fps, max_height: set.max_height, stage: stage.clone() };
-        let capture = platform::open(&mut saved, shape, |l| crate::log_line(&l), move |e| {
-            let _ = tx.send(Msg::CaptureLost(n, e));
-        });
+        let lost = move |e| drop(tx.send(Msg::CaptureLost(n, e)));
+        let mut stage = stage;
+        let mut capture = platform::open(&mut saved, shape.clone(), |l| crate::log_line(&l), lost.clone());
+        if let (Err(e), Some(_)) = (&capture, &stage) {
+            // Mieux vaut le jeu seul que rien du tout.
+            let e = e.clone();
+            capture = platform::open(&mut saved, Shape { stage: None, ..shape }, |l| crate::log_line(&l), lost);
+            if capture.is_ok() {
+                stage = None;
+                self.alert(Level::Warning, format!("Les calques de la scène sont impossibles sur ce PC ({e}). Seul le jeu est filmé."));
+            }
+        }
         // Même après un échec, le jeton a pu changer.
         let _ = save("source.json", &saved);
         self.source = Some(saved);
@@ -862,6 +913,7 @@ impl Core {
         self.release();
         if let Some(r) = r {
             let path = r?;
+            self.make_room(&path);
             self.edit(|s| s.last_recording = Some(path));
         }
         Ok(())
@@ -888,12 +940,18 @@ impl Core {
         Ok(())
     }
 
-    fn start_stream(&mut self) -> Res<()> {
+    fn start_stream(&mut self, test: bool) -> Res<()> {
+        if self.testing {
+            self.stop_stream();
+        }
         if self.hub.lock().unwrap().live.is_some() {
             return Ok(());
         }
         let set = self.settings();
-        let target = super::live::Target::new(&set)?;
+        let mut target = super::live::Target::new(&set)?;
+        if test {
+            target.test();
+        }
         // Twitch n'accepte que le H.264 pour tout le monde ; YouTube prend aussi HEVC et AV1.
         let codec = if set.service == Service::YouTube { set.codec } else { Codec::H264 };
         let hub = self.hub.clone();
@@ -904,7 +962,10 @@ impl Core {
         let out = live.clone();
         s.live = Some(s.capture.add(spec, move |p| out.video(&p))?);
         hub.lock().unwrap().live = Some(live);
-        self.edit(|st| st.stream = Some(Stream { status: StreamStatus::Connecting, since: None, kbps: 0, dropped: 0 }));
+        // L'essai ne doit pas s'afficher comme un direct.
+        if !test {
+            self.edit(|st| st.stream = Some(Stream { status: StreamStatus::Connecting, since: None, kbps: 0, dropped: 0 }));
+        }
         Ok(())
     }
 
@@ -918,7 +979,11 @@ impl Core {
         if let Some(l) = live {
             l.stop();
         }
-        self.edit(|s| s.stream = None);
+        self.testing = false;
+        self.edit(|s| {
+            s.stream = None;
+            s.stream_test.iter_mut().for_each(|t| t.running = false);
+        });
     }
 
     /// Arrête ce qui ne sert plus à personne.
@@ -1013,13 +1078,59 @@ impl Core {
         } else if full {
             self.lost("le fichier ne peut plus être écrit, le disque est peut-être plein");
         }
+        if self.testing {
+            self.follow_test();
+        }
         // Le stream s'est arrêté pour de bon : clé refusée ou coupure trop longue.
         let ended = self.hub.lock().unwrap().live.as_ref().and_then(|l| l.ended());
         if let Some(e) = ended {
+            let test = self.testing;
             self.stop_stream();
             self.release();
-            self.alert(Level::Error, format!("Le stream s'est arrêté : {e}."));
+            self.alert(Level::Error, if test { format!("Essai raté : {e}.") } else { format!("Le stream s'est arrêté : {e}.") });
             desktop::beep(300, 3);
+        }
+    }
+
+    /// Arrête l'essai après 15 secondes d'envoi et donne le résultat.
+    fn follow_test(&mut self) {
+        let mut st = Stream { status: StreamStatus::Connecting, since: None, kbps: 0, dropped: 0 };
+        self.hub.lock().unwrap().live.iter().for_each(|l| l.status(&mut st));
+        let steady = st.status == StreamStatus::Live;
+        let done = st.since.is_some_and(|t| t.elapsed() > Duration::from_secs(15));
+        let test = StreamTest { running: !done, kbps: st.kbps, dropped: st.dropped, ok: done && steady && st.dropped == 0 };
+        if done {
+            self.stop_stream();
+            self.release();
+        }
+        self.edit(|s| s.stream_test = Some(test));
+    }
+
+    /// Efface les plus anciennes vidéos de Sillage si l'utilisateur a fixé une limite. Jamais `keep`,
+    /// ni un fichier renommé.
+    fn make_room(&self, keep: &std::path::Path) {
+        let Some(max) = self.settings().max_gb else { return };
+        let Some(dir) = keep.parent() else { return };
+        let mut all: Vec<(String, u64, PathBuf)> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let size = e.metadata().ok().filter(|m| m.is_file())?.len();
+                Some((video_stamp(&name)?.to_string(), size, e.path()))
+            })
+            .collect();
+        all.sort();
+        let mut total: u64 = all.iter().map(|f| f.1).sum();
+        for (_, size, path) in all {
+            if total <= max as u64 * 1_000_000_000 {
+                break;
+            }
+            if path != keep && std::fs::remove_file(&path).is_ok() {
+                crate::log_line(&format!("limite de {max} Go : {} effacé", path.display()));
+                total -= size;
+            }
         }
     }
 

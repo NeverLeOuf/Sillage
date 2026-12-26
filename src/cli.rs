@@ -90,6 +90,7 @@ fn engine_script(words: impl Iterator<Item = String>) {
             "muet" => Command::MuteMic(true),
             "cameras" => Command::ListCameras,
             "scene-suivante" => Command::SetScene((set.scene + 1) % set.scenes.len()),
+            "essai-stream" => Command::TestStream,
             "test" => Command::Check,
             "stream" => Command::StartStream,
             "fin-stream" => Command::StopStream,
@@ -136,6 +137,13 @@ fn engine_script(words: impl Iterator<Item = String>) {
                     Some(("nouvelle-scene", v)) => {
                         set.scenes.push(Scene { name: v.into(), layers: vec![] });
                         set.scene = set.scenes.len() - 1;
+                    }
+                    Some(("limite", v)) => set.max_gb = v.parse().ok(),
+                    Some(("couper", v)) => {
+                        let n: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                        if let (Some(path), Some(&start), Some(&end)) = (e.state().last_recording, n.first(), n.get(1)) {
+                            e.send(Command::Cut { path, start, end });
+                        }
                     }
                     Some(("fps", v)) => set.fps = v.parse().unwrap_or(set.fps),
                     Some(("url", v)) => (set.service, set.stream_url) = (Service::Custom, v.into()),

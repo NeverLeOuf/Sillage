@@ -340,3 +340,30 @@ fn compose_scene() {
         assert!(near(at(700, 100), [0, 0, 128]) && near(at(100, 600), [0, 0, 0]));
     }
 }
+
+#[test]
+fn only_our_files_can_be_erased() {
+    use crate::engine::core::video_stamp;
+    assert_eq!(video_stamp("Clip 2026-12-25 21-46-03.mp4"), Some("2026-12-25 21-46-03"));
+    assert_eq!(video_stamp("Sillage 2026-12-25 21-46-03 (2).mp4"), Some("2026-12-25 21-46-03"));
+    for other in ["Ma finale.mp4", "Clip 2026-12-25 21-46-03 finale.mp4", "Clip 2026-12-25 21-46-03 (coupé).mp4", "Clip é.mp4", "Capture 2026-12-25 21-46-03.png"] {
+        assert_eq!(video_stamp(other), None, "{other}");
+    }
+}
+
+/// Coupe une vraie vidéo de chaque format et relit le résultat.
+#[test]
+fn lossless_cut() {
+    let dir = std::env::var("STREAMS").unwrap_or("/tmp/s".into());
+    for name in ["son", "clip"] {
+        let from = format!("{dir}/{name}.mp4");
+        if std::fs::metadata(&from).is_err() {
+            continue;
+        }
+        let to = format!("{dir}/{name}-coupe.mp4");
+        crate::cut::cut(from.as_ref(), to.as_ref(), 0.0, 1.0).unwrap();
+        // Couper une coupe marche aussi : le fichier produit est lu en entier.
+        crate::cut::cut(to.as_ref(), format!("{dir}/{name}-coupe2.mp4").as_ref(), 0.0, 0.5).unwrap();
+        assert!(crate::cut::cut(from.as_ref(), to.as_ref(), 2.0, 1.0).is_err());
+    }
+}

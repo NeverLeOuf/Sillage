@@ -173,7 +173,7 @@ impl Composer {
         chain.push(tee.clone());
         gst::Element::link_many(&chain).map_err(|_| "assemblage des calques impossible")?;
         let pad = || comp.request_pad_simple("sink_%u").ok_or("assemblage des calques impossible");
-        let mut slot = || -> Res<Slot> {
+        let slot = || -> Res<Slot> {
             let src = gst_app::AppSrc::builder().format(gst::Format::Time).build();
             pipeline.add(&src).map_err(|e| e.to_string())?;
             let pad = pad()?;

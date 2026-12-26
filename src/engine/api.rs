@@ -38,6 +38,11 @@ pub enum Command {
     SaveClip(Option<u32>),
     StartStream,
     StopStream,
+    /// Envoie 15 secondes à Twitch sans passer en direct. Voir `State::stream_test`. Twitch seulement.
+    TestStream,
+    /// Coupe une vidéo de Sillage sans perte, dans un nouveau fichier. Le début recule jusqu'à l'image clé
+    /// précédente, 2 secondes au plus. Voir `State::exporting` et `State::last_export`.
+    Cut { path: PathBuf, start: f32, end: f32 },
     SetAudio(Track, AudioTrack),
     /// Affiche une scène, même pendant un enregistrement ou un stream.
     SetScene(usize),
@@ -131,6 +136,8 @@ pub enum Quality {
 pub enum Service {
     Twitch,
     YouTube,
+    /// Kick donne à chacun son adresse : elle va dans `Settings::stream_url`.
+    Kick,
     /// Adresse RTMP libre, dans `Settings::stream_url`.
     Custom,
 }
@@ -197,6 +204,9 @@ pub struct Settings {
     pub scene: usize,
     /// `None` : dossier Vidéos/Sillage.
     pub folder: Option<PathBuf>,
+    /// Place maximale des vidéos, en Go. Au-delà, les plus anciennes sont EFFACÉES après chaque nouvelle
+    /// vidéo : l'interface doit le dire. Les fichiers renommés ne sont jamais touchés. `None` : pas de limite.
+    pub max_gb: Option<u32>,
     pub service: Service,
     pub stream_url: String,
     /// Gardée dans un fichier que seul l'utilisateur peut lire. Ne jamais l'afficher en clair.
@@ -223,6 +233,7 @@ impl Default for Settings {
             scenes: vec![Scene { name: "Jeu".into(), layers: vec![Layer { kind: LayerKind::Capture, rect: [0.0, 0.0, 1.0, 1.0], visible: true }] }],
             scene: 0,
             folder: None,
+            max_gb: None,
             service: Service::Twitch,
             stream_url: String::new(),
             stream_key: String::new(),
@@ -258,6 +269,9 @@ pub struct State {
     /// Touches qui marchent vraiment en ce moment. Voir `State::key`.
     pub keys: BTreeMap<Action, String>,
     pub last_screenshot: Option<PathBuf>,
+    pub exporting: bool,
+    pub last_export: Option<PathBuf>,
+    pub stream_test: Option<StreamTest>,
     /// Mis à jour chaque seconde. `None` quand rien ne tourne.
     pub stats: Option<Stats>,
     /// Octets libres sur le disque des vidéos.
@@ -371,6 +385,15 @@ pub struct Stream {
     pub kbps: u32,
     /// Images non envoyées parce que la connexion ne suit pas.
     pub dropped: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StreamTest {
+    pub running: bool,
+    pub kbps: u32,
+    pub dropped: u64,
+    /// La connexion a suivi du début à la fin.
+    pub ok: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -39,6 +39,15 @@ impl Target {
             // La clé passe en clair en RTMP : cette adresse ne sert que si la version chiffrée ne répond pas.
             Service::Twitch => vec!["rtmps://ingest.global-contribute.live-video.net:443/app".into(), "rtmp://live.twitch.tv/app".into()],
             Service::YouTube => vec!["rtmps://a.rtmps.youtube.com:443/live2".into()],
+            Service::Kick => {
+                let u = s.stream_url.trim().trim_end_matches('/');
+                if u.is_empty() {
+                    return Err("il manque l'adresse du serveur, à copier dans le tableau de bord de Kick".into());
+                }
+                // Kick n'affiche pas toujours la fin de l'adresse.
+                let bare = u.split_once("://").is_some_and(|(_, r)| !r.contains('/'));
+                vec![if bare { format!("{u}/app") } else { u.into() }]
+            }
             Service::Custom => {
                 let mut u = s.stream_url.trim().trim_end_matches('/').to_string();
                 // Certains services donnent une seule adresse, clé comprise.
@@ -55,6 +64,13 @@ impl Target {
         }
         urls.iter().try_for_each(|u| Address::parse(u).map(|_| ()))?;
         Ok(Target { urls, key })
+    }
+}
+
+impl Target {
+    /// Twitch reçoit le stream sans le montrer à personne.
+    pub fn test(&mut self) {
+        self.key += if self.key.contains('?') { "&bandwidthtest=true" } else { "?bandwidthtest=true" };
     }
 }
 

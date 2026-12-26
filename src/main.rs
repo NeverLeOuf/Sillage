@@ -3,6 +3,7 @@
 
 mod bits;
 mod cli;
+mod cut;
 mod engine;
 mod mp4;
 
