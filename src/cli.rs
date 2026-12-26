@@ -5,9 +5,16 @@ use crate::engine::core::SavedSource;
 use crate::engine::platform::{prepare, remote, sound};
 use crate::engine::check;
 use crate::engine::{api::*, Engine};
+use crate::ui;
 use std::time::Duration;
 
 pub fn main() {
+    // Lancé depuis un terminal, le programme y écrit quand même.
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
     prepare();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -26,12 +33,16 @@ pub fn main() {
             println!("\n2/2. Choisissez maintenant la fenêtre d'un jeu ou d'une vidéo avec du son. Parlez un peu : 12 secondes.\n");
             engine_script("fenetre clips enregistrer 12 clip arreter 1".split(' ').map(String::from));
         }
+        // Lancé avec la session : l'icône seulement.
+        Some("fond") => ui::run(false, true),
+        // La fenêtre avec un moteur simulé, pour la dessiner sans carte AMD.
+        Some("demo") => ui::run(true, false),
         Some(word) => {
             if !remote::send(word) {
                 println!("Sillage n'est pas ouvert.");
             }
         }
-        None => println!("L'interface arrive. En attendant : sillage test"),
+        None => ui::run(false, false),
     }
 }
 

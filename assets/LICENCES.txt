@@ -1,0 +1,8 @@
+NotoSans-Regular.ttf, NotoSans-Bold.ttf : Noto Sans, (c) The Noto Project Authors, SIL Open Font License 1.1.
+https://github.com/notofonts/latin-greek-cyrillic
+https://openfontlicense.org/open-font-license-official-text/
+
+icones.ttf, icones-pleines.ttf : Phosphor Icons, (c) Phosphor Icons, licence MIT.
+https://github.com/phosphor-icons/core
+
+Ces fichiers sont réduits aux caractères que Sillage utilise.

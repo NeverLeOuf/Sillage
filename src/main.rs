@@ -1,11 +1,15 @@
 //! Sillage : enregistre, garde des clips et streame un jeu avec la puce vidéo AMD.
 //! Tout le travail est dans engine/ ; cli.rs sert aux essais et aux raccourcis.
 
+// Sous Windows, pas de console derrière la fenêtre.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod bits;
 mod cli;
 mod cut;
 mod engine;
 mod mp4;
+mod ui;
 
 #[cfg(test)]
 mod tests;
