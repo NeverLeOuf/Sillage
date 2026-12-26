@@ -8,7 +8,7 @@ use super::live::Live;
 use super::check;
 use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
 use super::platform::{self, desktop, remote, sound};
-use super::video::{EncoderSpec, Rate};
+use super::video::{EncoderSpec, Rate, Shape};
 use super::Engine;
 use crate::bits::Codec;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,8 @@ pub enum Msg {
     /// Ordre venu d'un autre lancement de Sillage.
     Remote(String),
     Checked(SavedSource, Res<()>),
+    /// Une nouvelle image d'aperçu est prête : il suffit de prévenir l'interface.
+    Preview,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,6 +42,9 @@ pub struct SavedSource {
     pub kind: SourceKind,
     /// Permet de retrouver la même source sans redemander. Son contenu dépend du système.
     pub token: Option<String>,
+    /// Ce que l'interface affiche.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// Distribue les paquets encodés. Appelé par les fils de capture, jamais par l'interface.
@@ -91,6 +96,7 @@ struct Session {
     capture: platform::video::Capture,
     local: Option<platform::video::Branch>,
     live: Option<platform::video::Branch>,
+    preview: Option<platform::video::Branch>,
     format: Format,
     mixer: Arc<Mutex<Mixer>>,
     stop: Arc<AtomicBool>,
@@ -114,12 +120,15 @@ struct Core {
     session: Option<Session>,
     number: u64,
     source: Option<SavedSource>,
+    /// L'interface veut l'aperçu.
+    watch: bool,
+    preview: Arc<Mutex<Option<Arc<Thumbnail>>>>,
 }
 
 pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let settings: Settings = load("reglages.json").unwrap_or_default();
     let source: Option<SavedSource> = load("source.json");
-    let shown = source.as_ref().map(|s| Source { kind: s.kind, size: None, max_fps: None, direct: None, thumbnail: None });
+    let shown = source.as_ref().map(|s| Source { kind: s.kind, name: s.name.clone(), size: None, max_fps: None, direct: None, thumbnail: None });
     let state = Arc::new(Mutex::new(State { settings, source: shown, ..Default::default() }));
     let (tx, rx) = mpsc::channel();
     let (a, b) = (tx.clone(), tx.clone());
@@ -135,9 +144,10 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     remote::listen(move |w| {
         let _ = a.send(Msg::Remote(w.into()));
     });
-    let engine = Engine { tx: tx.clone(), state: state.clone(), thread: Default::default() };
+    let preview: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
+    let engine = Engine { tx: tx.clone(), state: state.clone(), preview: preview.clone(), thread: Default::default() };
     let thread = std::thread::Builder::new().name("moteur".into()).spawn(move || {
-        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source };
+        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source, watch: false, preview };
         let mut next = Instant::now();
         loop {
             let wait = if c.session.is_some() { Duration::from_millis(100) } else { Duration::from_secs(5) };
@@ -184,8 +194,14 @@ fn save(name: &str, v: &impl Serialize) -> Res<()> {
     write().map_err(|e| format!("réglages non enregistrés : {e}"))
 }
 
-fn qp(q: Quality) -> u32 {
-    [30, 25, 21, 17][q as usize]
+fn rate(s: &Settings) -> Rate {
+    match s.quality {
+        Quality::Low => Rate::Quality(30),
+        Quality::Medium => Rate::Quality(25),
+        Quality::High => Rate::Quality(21),
+        Quality::VeryHigh => Rate::Quality(17),
+        Quality::Custom => Rate::Constant(s.record_kbps),
+    }
 }
 
 impl Core {
@@ -208,7 +224,10 @@ impl Core {
             Msg::User(c) => self.command(c),
             Msg::Chosen(r) => {
                 self.edit(|s| s.busy = false);
-                r.and_then(|(saved, thumbnail)| self.chosen(saved, thumbnail))
+                let r = r.and_then(|(saved, thumbnail)| self.chosen(saved, thumbnail));
+                // Choix annulé : l'aperçu de l'ancienne source revient.
+                self.show_preview();
+                r
             }
             Msg::CaptureLost(n, why) => {
                 if n == self.number && self.session.is_some() {
@@ -242,6 +261,7 @@ impl Core {
                     }
                 }
             }
+            Msg::Preview => Ok(()),
             Msg::Checked(saved, r) => {
                 self.edit(|s| {
                     s.busy = false;
@@ -252,6 +272,7 @@ impl Core {
                 if let Some(s) = &mut self.source {
                     *s = saved;
                     let _ = save("source.json", s);
+                    self.show_preview();
                 }
                 r
             }
@@ -264,22 +285,19 @@ impl Core {
     fn command(&mut self, c: Command) -> Res<()> {
         match c {
             Command::ChooseSource(kind) => {
-                if self.session.is_some() {
-                    return Err("arrêtez d'abord l'enregistrement, les clips et le stream pour changer de source".into());
-                }
+                self.unused()?;
                 if let Some(list) = platform::choices(kind) {
                     self.edit(|s| s.choices = Some(list));
                     return Ok(());
                 }
+                self.free_source()?;
                 self.choose(move || platform::choose(kind));
                 Ok(())
             }
             Command::Choose(id) => {
                 self.edit(|s| s.choices = None);
                 if let Some(id) = id {
-                    if self.session.is_some() {
-                        return Err("arrêtez d'abord l'enregistrement, les clips et le stream pour changer de source".into());
-                    }
+                    self.free_source()?;
                     self.choose(move || platform::take(id));
                 }
                 Ok(())
@@ -287,6 +305,8 @@ impl Core {
             Command::SetSettings(mut n) => {
                 n.fps = n.fps.clamp(24, 240);
                 n.clip_seconds = n.clip_seconds.clamp(15, 300);
+                n.record_kbps = n.record_kbps.clamp(2_000, 200_000);
+                n.max_height = n.max_height.map(|h| h.clamp(360, 4320));
                 n.stream_kbps = n.stream_kbps.clamp(500, 50_000);
                 let old = self.settings();
                 self.edit(|s| s.settings = n.clone());
@@ -298,7 +318,23 @@ impl Core {
                         r.set_seconds(n.clip_seconds);
                     }
                 }
+                // La fréquence et les pistes sont fixées au lancement de la capture : si elle ne sert
+                // qu'à l'aperçu, on la relance pour que le prochain enregistrement en tienne compte.
+                let on = |s: &Settings| (s.fps, s.max_height, s.separate_tracks, s.audio.map(|a| a.enabled));
+                if on(&old) != on(&n) && !self.used() && self.session.take().is_some() {
+                    self.show_preview();
+                }
                 save("reglages.json", &n)
+            }
+            Command::SetPreview(on) => {
+                self.watch = on;
+                if on {
+                    self.show_preview();
+                } else {
+                    self.hide_preview();
+                    self.release();
+                }
+                Ok(())
             }
             Command::SetAudio(t, a) => {
                 let mut n = self.settings();
@@ -343,6 +379,59 @@ impl Core {
         }
     }
 
+    /// Un enregistrement, des clips ou un stream sont en cours.
+    fn used(&self) -> bool {
+        let h = self.hub.lock().unwrap();
+        h.file.is_some() || h.replay.is_some() || h.live.is_some()
+    }
+
+    fn unused(&self) -> Res<()> {
+        if self.used() {
+            return Err("arrêtez d'abord l'enregistrement, les clips et le stream".into());
+        }
+        Ok(())
+    }
+
+    /// Libère la source pour en changer. L'aperçu seul ne l'empêche pas.
+    fn free_source(&mut self) -> Res<()> {
+        self.unused()?;
+        self.hide_preview();
+        self.session = None;
+        Ok(())
+    }
+
+    /// Montre l'aperçu s'il est demandé et possible. Il ne doit jamais empêcher d'enregistrer.
+    fn show_preview(&mut self) {
+        if !self.watch || self.source.is_none() || self.edit(|s| s.busy) {
+            return;
+        }
+        let (slot, tx) = (self.preview.clone(), self.tx.clone());
+        let r = self.session().and_then(|s| {
+            if s.preview.is_none() {
+                s.preview = Some(s.capture.add_preview(move |t| {
+                    *slot.lock().unwrap() = Some(Arc::new(t));
+                    let _ = tx.send(Msg::Preview);
+                })?);
+            }
+            Ok(())
+        });
+        self.edit(|s| s.preview = r.is_ok());
+        if let Err(e) = r {
+            self.release();
+            self.alert(Level::Warning, format!("Pas d'aperçu : {e}."));
+        }
+    }
+
+    fn hide_preview(&mut self) {
+        if let Some(s) = &mut self.session {
+            if let Some(b) = s.preview.take() {
+                s.capture.remove(b);
+            }
+        }
+        *self.preview.lock().unwrap() = None;
+        self.edit(|s| s.preview = false);
+    }
+
     /// Le bureau peut attendre l'utilisateur : le moteur, lui, doit rester disponible.
     fn choose(&self, f: impl FnOnce() -> Res<(SavedSource, Option<Thumbnail>)> + Send + 'static) {
         self.edit(|s| s.busy = true);
@@ -353,10 +442,8 @@ impl Core {
     }
 
     fn check(&mut self) -> Res<()> {
-        if self.session.is_some() {
-            return Err("arrêtez d'abord l'enregistrement, les clips et le stream".into());
-        }
-        let mut source = self.source.clone().unwrap_or(SavedSource { kind: SourceKind::Screen, token: None });
+        self.free_source()?;
+        let mut source = self.source.clone().unwrap_or(SavedSource { kind: SourceKind::Screen, token: None, name: None });
         self.edit(|s| (s.busy, s.check) = (true, Some(Check { running: true, lines: vec![] })));
         let (state, tx) = (self.state.clone(), self.tx.clone());
         std::thread::spawn(move || {
@@ -372,7 +459,7 @@ impl Core {
     }
 
     fn chosen(&mut self, saved: SavedSource, thumbnail: Option<Thumbnail>) -> Res<()> {
-        let source = Source { kind: saved.kind, size: None, max_fps: None, direct: None, thumbnail: thumbnail.map(Arc::new) };
+        let source = Source { kind: saved.kind, name: saved.name.clone(), size: None, max_fps: None, direct: None, thumbnail: thumbnail.map(Arc::new) };
         self.edit(|s| s.source = Some(source));
         save("source.json", &saved)?;
         self.source = Some(saved);
@@ -395,7 +482,7 @@ impl Core {
         let set = self.settings();
         self.number += 1;
         let (n, tx) = (self.number, self.tx.clone());
-        let capture = platform::open(&mut saved, set.fps, |l| crate::log_line(&l), move |e| {
+        let capture = platform::open(&mut saved, Shape { fps: set.fps, max_height: set.max_height }, |l| crate::log_line(&l), move |e| {
             let _ = tx.send(Msg::CaptureLost(n, e));
         });
         // Même après un échec, le jeton a pu changer.
@@ -403,8 +490,10 @@ impl Core {
         self.source = Some(saved);
         let capture = capture?;
         let i = capture.info.clone();
+        let name = self.source.as_ref().and_then(|s| s.name.clone());
         self.edit(|s| {
             if let Some(src) = &mut s.source {
+                src.name = name;
                 (src.size, src.max_fps, src.direct) = (Some((i.width, i.height)), i.max_fps, Some(i.direct));
             }
         });
@@ -437,7 +526,7 @@ impl Core {
                 }
             }
         });
-        Ok(Session { capture, local: None, live: None, format, mixer, stop, mix: mix.ok(), _sound: sound })
+        Ok(Session { capture, local: None, live: None, preview: None, format, mixer, stop, mix: mix.ok(), _sound: sound })
     }
 
     /// Ajoute l'encodeur commun à l'enregistrement et aux clips.
@@ -448,7 +537,7 @@ impl Core {
         if s.local.is_none() {
             let fps = s.format.fps;
             s.format.codec = set.codec;
-            let spec = EncoderSpec { codec: set.codec, rate: Rate::Quality(qp(set.quality)), fps };
+            let spec = EncoderSpec { codec: set.codec, rate: rate(&set), fps };
             {
                 let mut h = hub.lock().unwrap();
                 (h.last, h.seen) = (None, Some(Instant::now()));
@@ -576,7 +665,7 @@ impl Core {
                 s.capture.remove(b);
             }
         }
-        if !local && !live {
+        if !local && !live && s.preview.is_none() {
             self.session = None;
             self.edit(|s| s.levels = [0.0; 3]);
         }
@@ -591,6 +680,7 @@ impl Core {
         let recording = file.is_some();
         let saved = file.map(FileOutput::finish);
         self.stop_stream();
+        self.hide_preview();
         self.session = None;
         self.edit(|s| {
             (s.recording, s.replay, s.levels) = (None, None, [0.0; 3]);
@@ -602,15 +692,19 @@ impl Core {
             (true, true, _) => "L'enregistrement et le stream se sont arrêtés",
             (true, ..) => "L'enregistrement s'est arrêté",
             (_, true, _) => "Le stream s'est arrêté",
-            _ => "Les clips se sont arrêtés",
+            _ if had_replay => "Les clips se sont arrêtés",
+            _ => "L'aperçu s'est arrêté",
         };
         let end = match saved {
             Some(Ok(_)) => " La vidéo est sauvegardée jusque-là.",
             Some(Err(_)) => " La vidéo n'a pas pu être terminée.",
             None => "",
         };
-        self.alert(Level::Error, format!("{what} : {why}.{end}"));
-        desktop::beep(300, 3);
+        let serious = recording || had_live || had_replay;
+        self.alert(if serious { Level::Error } else { Level::Warning }, format!("{what} : {why}.{end}"));
+        if serious {
+            desktop::beep(300, 3);
+        }
     }
 
     fn refresh(&mut self) {
@@ -656,6 +750,7 @@ impl Core {
     }
 
     fn quit(&mut self) {
+        self.hide_preview();
         self.stop_stream();
         self.hub.lock().unwrap().replay = None;
         if let Err(e) = self.stop_recording() {

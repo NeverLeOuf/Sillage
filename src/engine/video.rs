@@ -26,6 +26,29 @@ pub struct Info {
     pub direct: bool,
 }
 
+/// Taille de la vidéo : celle de la source, ou réduite à `max` lignes. Dimensions paires.
+pub fn output_size(w: u32, h: u32, max: Option<u32>) -> (u32, u32) {
+    match max {
+        Some(m) if m < h => (((w * m + h / 2) / h).max(2) & !1, m.max(2) & !1),
+        _ => (w & !1, h & !1),
+    }
+}
+
+pub const PREVIEW_FPS: u32 = 30;
+
+/// Ce que la capture doit produire.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape {
+    pub fps: u32,
+    pub max_height: Option<u32>,
+}
+
+/// Taille de l'aperçu : 960 pixels de large au plus, dimensions paires.
+pub fn preview_size(w: u32, h: u32) -> (u32, u32) {
+    let pw = w.min(960).max(2) & !1;
+    (pw, (h * pw / w.max(1)).max(2) & !1)
+}
+
 /// Réduit une image RGBA à 640 pixels de large au plus, en moyennant les pixels.
 pub fn shrink(data: &[u8], w: usize, h: usize, stride: usize) -> Thumbnail {
     let tw = w.min(640);

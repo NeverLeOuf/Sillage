@@ -6,7 +6,8 @@
 use super::portal::Portal;
 use crate::bits::{to_sample, Codec};
 use crate::engine::output::Picture;
-use crate::engine::video::{shrink, EncoderSpec, Info, Rate};
+use crate::engine::api::Thumbnail;
+use crate::engine::video::{output_size, preview_size, shrink, EncoderSpec, Info, Rate, Shape, PREVIEW_FPS};
 use gst::prelude::*;
 use gst_video::prelude::*;
 use gstreamer as gst;
@@ -129,8 +130,9 @@ fn caps(text: &str) -> Res<gst::Element> {
 
 impl Capture {
     /// Lance la capture. `failed` est appelé une seule fois si elle s'arrête sans qu'on l'ait demandé.
-    pub fn start(portal: Portal, gpu: &Gpu, fps: u32, direct: bool, failed: impl Fn(String) + Send + 'static) -> Res<Capture> {
+    pub fn start(portal: Portal, gpu: &Gpu, shape: Shape, direct: bool, failed: impl Fn(String) + Send + 'static) -> Res<Capture> {
         init()?;
+        let fps = shape.fps;
         let post = gpu.factory("postproc").ok_or("le convertisseur vidéo ne répond pas : vérifiez que « mesa » et « libva » sont à jour")?;
         let post = post.create().build().map_err(|e| e.to_string())?;
         let src = make("pipewiresrc")?;
@@ -170,8 +172,8 @@ impl Capture {
             if let Some(gst::EventView::Caps(c)) = i.event().map(|e| e.view()) {
                 let mut found = f.lock().unwrap();
                 if let (None, Some(s)) = (&*found, c.caps().structure(0)) {
-                    let even = |k: &str| s.get::<i32>(k).unwrap_or(0) as u32 & !1;
-                    let (width, height) = (even("width"), even("height"));
+                    let get = |k: &str| s.get::<i32>(k).unwrap_or(0) as u32;
+                    let (width, height) = output_size(get("width"), get("height"), shape.max_height);
                     let max_fps = s.get::<gst::Fraction>("max-framerate").ok().map(|r| r.numer() as f64 / r.denom() as f64);
                     let size = format!("{},width={width},height={height}", o.property::<gst::Caps>("caps"));
                     if let Ok(c) = size.parse::<gst::Caps>() {
@@ -258,23 +260,61 @@ impl Capture {
                     .build(),
             )
             .build();
-        let elements = vec![queue, enc, parse, sink.upcast::<gst::Element>()];
-        self.pipeline.add_many(&elements).map_err(|e| e.to_string())?;
-        let link = || -> Res<gst::Pad> {
-            gst::Element::link_many(&elements).map_err(|_| missing())?;
+        self.attach(vec![queue, enc, parse, sink.upcast()]).ok_or_else(missing)
+    }
+
+    /// Petites images pour la fenêtre. La carte les réduit avant de les donner au processeur.
+    pub fn add_preview(&self, frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
+        let (w, h) = preview_size(self.info.width, self.info.height);
+        let queue = make("queue")?;
+        queue.set_property("max-size-buffers", 1u32);
+        queue.set_property_from_str("leaky", "downstream");
+        let rate = make("videorate")?;
+        rate.set_property("drop-only", true);
+        rate.set_property("max-rate", PREVIEW_FPS as i32);
+        let post = self.gpu.factory("postproc").and_then(|f| f.create().build().ok()).ok_or("aperçu indisponible")?;
+        let small = caps(&format!("video/x-raw,width={w},height={h}"))?;
+        let rgba: gst::Caps = "video/x-raw,format=RGBA".parse().map_err(|_| "aperçu indisponible")?;
+        let sink = gst_app::AppSink::builder()
+            .caps(&rgba)
+            .sync(false)
+            .max_buffers(1)
+            .drop(true)
+            .callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |s| {
+                        let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        if let Some(t) = pixels(&sample, |data, w, h, stride| {
+                            let rgba = (0..h).flat_map(|y| &data[y * stride..y * stride + w * 4]).copied().collect();
+                            Thumbnail { width: w as u32, height: h as u32, rgba }
+                        }) {
+                            frame(t);
+                        }
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            )
+            .build();
+        self.attach(vec![queue, rate, post, small, make("videoconvertscale")?, sink.upcast()]).ok_or_else(|| "aperçu indisponible".into())
+    }
+
+    /// Branche une suite d'éléments sur la capture qui tourne.
+    fn attach(&self, elements: Vec<gst::Element>) -> Option<Branch> {
+        let link = || -> Option<gst::Pad> {
+            gst::Element::link_many(&elements).ok()?;
             for e in elements.iter().rev() {
-                e.sync_state_with_parent().map_err(|_| missing())?;
+                e.sync_state_with_parent().ok()?;
             }
-            let pad = self.tee.request_pad_simple("src_%u").ok_or("sortie de capture indisponible")?;
-            let sink = elements[0].static_pad("sink").ok_or("file sans entrée")?;
-            pad.link(&sink).map_err(|_| missing())?;
-            Ok(pad)
+            let pad = self.tee.request_pad_simple("src_%u")?;
+            pad.link(&elements[0].static_pad("sink")?).ok()?;
+            Some(pad)
         };
+        self.pipeline.add_many(&elements).ok()?;
         match link() {
-            Ok(pad) => Ok(Branch { elements, pad }),
-            Err(e) => {
+            Some(pad) => Some(Branch { elements, pad }),
+            None => {
                 self.discard(&elements);
-                Err(e)
+                None
             }
         }
     }
@@ -374,8 +414,16 @@ fn configure(e: &gst::Element, s: &EncoderSpec) {
     }
 }
 
+/// Donne accès aux pixels RGBA d'une image : données, largeur, hauteur, octets par ligne.
+fn pixels<T>(s: &gst::Sample, f: impl FnOnce(&[u8], usize, usize, usize) -> T) -> Option<T> {
+    let info = gst_video::VideoInfo::from_caps(s.caps()?).ok()?;
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(s.buffer()?, &info).ok()?;
+    let stride = frame.plane_stride()[0] as usize;
+    Some(f(frame.plane_data(0).ok()?, info.width() as usize, info.height() as usize, stride))
+}
+
 /// Une image fixe de la source, réduite, pour l'interface.
-pub fn thumbnail(portal: &Portal) -> Option<crate::engine::api::Thumbnail> {
+pub fn thumbnail(portal: &Portal) -> Option<Thumbnail> {
     init().ok()?;
     let src = make("pipewiresrc").ok()?;
     src.set_property("fd", unsafe { libc::dup(portal.fd.as_raw_fd()) });
@@ -390,13 +438,7 @@ pub fn thumbnail(portal: &Portal) -> Option<crate::engine::api::Thumbnail> {
     gst::Element::link_many(chain).ok()?;
     let _ = pipeline.set_state(gst::State::Playing);
     let sample = sink.try_pull_sample(gst::ClockTime::from_seconds(3));
-    let image = sample.and_then(|s| {
-        let info = gst_video::VideoInfo::from_caps(s.caps()?).ok()?;
-        let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(s.buffer()?, &info).ok()?;
-        let (w, h, stride) = (info.width(), info.height(), frame.plane_stride()[0] as usize);
-        let data = frame.plane_data(0).ok()?;
-        Some(shrink(data, w as usize, h as usize, stride))
-    });
+    let image = sample.and_then(|s| pixels(&s, shrink));
     let _ = pipeline.set_state(gst::State::Null);
     image
 }

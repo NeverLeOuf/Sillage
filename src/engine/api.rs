@@ -16,6 +16,9 @@ pub enum Command {
     ChooseSource(SourceKind),
     /// Retient une entrée de `State::choices`. `None` : referme la liste.
     Choose(Option<u64>),
+    /// Aperçu en direct, à lire avec `Engine::preview`. À couper dès que la fenêtre n'est plus visible :
+    /// il fait tourner la capture même sans enregistrement, et coûte un peu de travail à la carte.
+    SetPreview(bool),
     /// Enregistre les réglages. Ceux de l'image s'appliquent au prochain démarrage.
     SetSettings(Settings),
     StartRecording,
@@ -67,6 +70,8 @@ pub enum Quality {
     Medium,
     High,
     VeryHigh,
+    /// Débit fixe, dans `Settings::record_kbps`.
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +87,11 @@ pub enum Service {
 pub struct Settings {
     pub codec: Codec,
     pub quality: Quality,
+    /// Débit de `Quality::Custom`, de 2 000 à 200 000.
+    pub record_kbps: u32,
+    /// Réduit l'image si la source est plus haute, par exemple 1080. `None` : taille de la source.
+    pub max_height: Option<u32>,
+    /// De 24 à 240.
     pub fps: u32,
     pub audio: [AudioTrack; 3],
     /// Écrit aussi chaque piste à part, pour le montage. La première piste est toujours le mélange.
@@ -102,6 +112,8 @@ impl Default for Settings {
         Settings {
             codec: Codec::Av1,
             quality: Quality::High,
+            record_kbps: 35_000,
+            max_height: None,
             fps: 60,
             audio: [AudioTrack { enabled: true, volume: 1.0 }; 3],
             separate_tracks: true,
@@ -121,6 +133,8 @@ pub struct State {
     pub settings: Settings,
     /// Source retenue. `None` : rien de choisi, il faut montrer le choix en premier.
     pub source: Option<Source>,
+    /// L'aperçu tourne. Faux aussi s'il a été demandé mais que la capture n'a pas pu démarrer.
+    pub preview: bool,
     /// Fenêtres ou écrans à proposer (Windows seulement). `None` : rien à demander.
     pub choices: Option<Vec<Choice>>,
     /// La capture démarre ou attend la réponse du bureau.
@@ -151,7 +165,9 @@ pub struct Check {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
     pub kind: SourceKind,
-    /// Dimensions et fréquence, connues une fois la capture lancée.
+    /// Titre de la fenêtre et programme, ou écran. Toujours `None` sous Linux : le bureau ne le dit pas.
+    pub name: Option<String>,
+    /// Dimensions de la vidéo et fréquence, connues une fois la capture lancée.
     pub size: Option<(u32, u32)>,
     pub max_fps: Option<f64>,
     /// L'image reste sur la carte graphique (sinon le processeur la copie, ce qui coûte des FPS).

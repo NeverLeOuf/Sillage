@@ -15,7 +15,7 @@ pub mod video;
 #[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
 pub mod platform;
 
-use api::{Command, State};
+use api::{Command, State, Thumbnail};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -26,6 +26,7 @@ use self::core::Msg;
 pub struct Engine {
     tx: mpsc::Sender<Msg>,
     state: Arc<Mutex<State>>,
+    preview: Arc<Mutex<Option<Arc<Thumbnail>>>>,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -46,6 +47,12 @@ impl Engine {
 
     pub fn state(&self) -> State {
         self.state.lock().unwrap().clone()
+    }
+
+    /// Dernière image de l'aperçu (960 pixels de large au plus, 30 par seconde). `on_change` est appelé à
+    /// chaque nouvelle image ; `Arc::ptr_eq` dit si elle a changé.
+    pub fn preview(&self) -> Option<Arc<Thumbnail>> {
+        self.preview.lock().unwrap().clone()
     }
 
     /// À appeler avant de quitter le programme : attend que les vidéos soient terminées.

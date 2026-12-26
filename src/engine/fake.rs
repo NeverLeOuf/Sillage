@@ -9,8 +9,10 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let (tx, rx) = mpsc::channel::<Msg>();
     let state = Arc::new(Mutex::new(State { clip_shortcut: Some("Alt+F10".into()), free_disk: Some(412_000_000_000), ..Default::default() }));
     let shared = state.clone();
+    let preview: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
+    let (images, mut n) = (preview.clone(), 0);
     std::thread::spawn(move || loop {
-        let cmd = rx.recv_timeout(Duration::from_millis(100));
+        let cmd = rx.recv_timeout(Duration::from_millis(33));
         if matches!(cmd, Err(mpsc::RecvTimeoutError::Disconnected)) {
             return;
         }
@@ -22,10 +24,10 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
         let live = s.recording.is_some() || s.replay.is_some() || s.stream.is_some();
         let max = s.settings.clip_seconds as f32;
         if let Some(r) = &mut s.recording {
-            r.bytes += 437_500;
+            r.bytes += 145_800;
         }
         if let Some(r) = &mut s.replay {
-            r.seconds = (r.seconds + 0.1).min(max);
+            r.seconds = (r.seconds + 0.033).min(max);
             r.bytes = (r.seconds * 4_375_000.0) as u64;
         }
         if let Some(st) = &mut s.stream {
@@ -38,20 +40,24 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
             let wave = (0.5 + 0.35 * (t * (2.0 + i as f64)).sin()) as f32;
             s.levels[i] = if live && s.settings.audio[i].enabled { wave * s.settings.audio[i].volume.min(1.0) } else { 0.0 };
         }
+        let watch = s.preview;
         drop(s);
-        if live || asked {
+        n += 1;
+        *images.lock().unwrap() = watch.then(|| Arc::new(picture(n)));
+        if live || asked || watch {
             on_change();
         }
     });
-    Engine { tx, state, thread: Default::default() }
+    Engine { tx, state, preview, thread: Default::default() }
 }
 
 fn apply(s: &mut State, c: Command) {
     let folder = std::path::PathBuf::from("/home/joueur/Vidéos/Sillage");
     match c {
         Command::ChooseSource(kind) => {
-            s.source = Some(Source { kind, size: Some((1920, 1080)), max_fps: Some(360.0), direct: Some(true), thumbnail: None });
+            s.source = Some(Source { kind, name: Some("Xonotic (xonotic.exe)".into()), size: Some((1920, 1080)), max_fps: Some(360.0), direct: Some(true), thumbnail: None });
         }
+        Command::SetPreview(on) => s.preview = on && s.source.is_some(),
         Command::SetSettings(n) => s.settings = n,
         Command::StartRecording => {
             s.recording = Some(Recording { since: Instant::now(), path: folder.join("Jeu 2026-12-25 21-46.mp4"), bytes: 0, lost: 0 });
@@ -76,4 +82,21 @@ fn apply(s: &mut State, c: Command) {
         Command::Choose(_) => s.choices = None,
         Command::Quit => {}
     }
+}
+
+/// Image de 480x270 : un dégradé et un carré blanc qui se déplace.
+fn picture(n: u32) -> Thumbnail {
+    let (width, height) = (480, 270);
+    let left = n * 4 % (width - 40);
+    let rgba = (0..width * height)
+        .flat_map(|i| {
+            let (x, y) = (i % width, i / width);
+            if (left..left + 40).contains(&x) && (110..150).contains(&y) {
+                [255; 4]
+            } else {
+                [(x / 4) as u8, 60 + (y / 3) as u8, 110, 255]
+            }
+        })
+        .collect();
+    Thumbnail { width, height, rgba }
 }

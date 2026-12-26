@@ -10,7 +10,7 @@ use super::{Ctx, Res};
 use crate::bits::to_sample;
 use crate::engine::api::Thumbnail;
 use crate::engine::output::Picture;
-use crate::engine::video::{shrink, EncoderSpec, Info};
+use crate::engine::video::{output_size, preview_size, shrink, EncoderSpec, Info, Shape, PREVIEW_FPS};
 use crate::log;
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
@@ -72,7 +72,8 @@ struct Converter {
 }
 
 impl Converter {
-    unsafe fn new(d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, src: SizeInt32, w: u32, h: u32, fps: u32) -> Res<Self> {
+    /// `count` images de sortie : de la vidéo NV12, ou du RVB relu depuis une image NV12 (`rgb`).
+    unsafe fn new(d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, src: SizeInt32, (w, h): (u32, u32), fps: u32, count: usize, rgb: bool) -> Res<Self> {
         let dev: ID3D11VideoDevice = d3d.cast().ctx("ID3D11VideoDevice")?;
         let ctx: ID3D11VideoContext = ctx.cast().ctx("ID3D11VideoContext")?;
         let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
@@ -89,33 +90,35 @@ impl Converter {
         let list = dev.CreateVideoProcessorEnumerator(&desc).ctx("Convertisseur vidéo")?;
         let proc_ = dev.CreateVideoProcessor(&list, 0).ctx("Convertisseur vidéo")?;
         let mut outs = vec![];
-        for _ in 0..RING {
+        for _ in 0..count {
             let td = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: if rgb { DXGI_FORMAT_B8G8R8A8_UNORM } else { DXGI_FORMAT_NV12 },
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                 ..Default::default()
             };
             let mut tex = None;
-            d3d.CreateTexture2D(&td, None, Some(&mut tex)).ctx("Texture NV12")?;
-            let tex = tex.ok_or("texture NV12 vide")?;
+            d3d.CreateTexture2D(&td, None, Some(&mut tex)).ctx("Texture de sortie")?;
+            let tex = tex.ok_or("texture vide")?;
             let vd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 ..Default::default()
             };
             let mut view = None;
-            dev.CreateVideoProcessorOutputView(&tex, &list, &vd, Some(&mut view)).ctx("Vue NV12")?;
-            outs.push((tex, view.ok_or("vue NV12 vide")?));
+            dev.CreateVideoProcessorOutputView(&tex, &list, &vd, Some(&mut view)).ctx("Vue de sortie")?;
+            outs.push((tex, view.ok_or("vue vide")?));
         }
-        // Écran RVB complet -> vidéo BT.709, plage limitée. Aucune « amélioration » du pilote.
+        // L'écran est en RVB complet, la vidéo en BT.709 à plage limitée. Aucune « amélioration » du pilote.
         if let Ok(c1) = ctx.cast::<ID3D11VideoContext1>() {
-            c1.VideoProcessorSetStreamColorSpace1(&proc_, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            c1.VideoProcessorSetOutputColorSpace1(&proc_, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            let (screen, video) = (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            let (from, to) = if rgb { (video, screen) } else { (screen, video) };
+            c1.VideoProcessorSetStreamColorSpace1(&proc_, 0, from);
+            c1.VideoProcessorSetOutputColorSpace1(&proc_, to);
         }
         ctx.VideoProcessorSetStreamAutoProcessingMode(&proc_, 0, false);
         ctx.VideoProcessorSetStreamFrameFormat(&proc_, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
@@ -275,6 +278,69 @@ unsafe fn texture(f: &Direct3D11CaptureFrame) -> Res<ID3D11Texture2D> {
     access.GetInterface().ctx("Image")
 }
 
+/// Texture que le processeur peut lire, de la même taille que `from`.
+unsafe fn readable(dev: &ID3D11Device, from: &ID3D11Texture2D) -> Res<ID3D11Texture2D> {
+    let mut d = D3D11_TEXTURE2D_DESC::default();
+    from.GetDesc(&mut d);
+    (d.Usage, d.BindFlags, d.MiscFlags) = (D3D11_USAGE_STAGING, 0, 0);
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+    let mut copy = None;
+    dev.CreateTexture2D(&d, None, Some(&mut copy)).ctx("Copie de l'image")?;
+    copy.ok_or_else(|| "copie vide".into())
+}
+
+/// Lit une texture BVR et la rend en RVB. `f` reçoit les pixels, la largeur, la hauteur et les octets par ligne.
+unsafe fn read(ctx: &ID3D11DeviceContext, t: &ID3D11Texture2D, f: impl FnOnce(&[u8], usize, usize, usize) -> Thumbnail) -> Res<Thumbnail> {
+    let mut d = D3D11_TEXTURE2D_DESC::default();
+    t.GetDesc(&mut d);
+    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+    ctx.Map(t, 0, D3D11_MAP_READ, 0, Some(&mut m)).ctx("Lecture de l'image")?;
+    let (w, h, stride) = (d.Width as usize, d.Height as usize, m.RowPitch as usize);
+    let mut t2 = f(std::slice::from_raw_parts(m.pData as *const u8, stride * (h - 1) + w * 4), w, h, stride);
+    ctx.Unmap(t, 0);
+    for p in t2.rgba.chunks_exact_mut(4) {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    Ok(t2)
+}
+
+type Frame = Box<dyn Fn(Thumbnail) + Send + Sync>;
+
+/// Aperçu : la carte réduit l'image, et le processeur la lit un tour plus tard pour ne jamais l'attendre.
+struct Preview {
+    conv: Converter,
+    copy: ID3D11Texture2D,
+    pending: bool,
+    next: Instant,
+}
+
+impl Preview {
+    unsafe fn new(g: &Grab, w: u32, h: u32) -> Res<Preview> {
+        let size = SizeInt32 { Width: w as i32, Height: h as i32 };
+        let conv = Converter::new(&g.dev, &g.ctx, size, preview_size(w, h), PREVIEW_FPS, 1, true)?;
+        let copy = readable(&g.dev, &conv.outs[0].0)?;
+        Ok(Preview { conv, copy, pending: false, next: Instant::now() })
+    }
+
+    unsafe fn step(&mut self, g: &Grab, from: &ID3D11Texture2D, frame: &Frame) -> Res<()> {
+        if Instant::now() < self.next {
+            return Ok(());
+        }
+        self.next = Instant::now() + Duration::from_micros(1_000_000 / PREVIEW_FPS as u64 - 2_000);
+        if self.pending {
+            frame(read(&g.ctx, &self.copy, |data, w, h, stride| {
+                let rgba = (0..h).flat_map(|y| &data[y * stride..y * stride + w * 4]).copied().collect();
+                Thumbnail { width: w as u32, height: h as u32, rgba }
+            })?);
+        }
+        self.conv.run(from, 0)?;
+        g.ctx.CopyResource(&self.copy, &self.conv.outs[0].0);
+        self.pending = true;
+        Ok(())
+    }
+}
+
 /// Une image fixe de la source, réduite, pour l'interface.
 pub fn thumbnail(target: Target) -> Res<Thumbnail> {
     // Sur un autre fil : l'appelant garde son propre mode COM.
@@ -292,24 +358,9 @@ pub fn thumbnail(target: Target) -> Res<Thumbnail> {
             std::thread::sleep(Duration::from_millis(10));
         };
         let from = texture(&frame)?;
-        let mut d = D3D11_TEXTURE2D_DESC::default();
-        from.GetDesc(&mut d);
-        (d.Usage, d.BindFlags, d.MiscFlags) = (D3D11_USAGE_STAGING, 0, 0);
-        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        let mut copy = None;
-        g.dev.CreateTexture2D(&d, None, Some(&mut copy)).ctx("Copie de l'image")?;
-        let copy = copy.ok_or("copie vide")?;
+        let copy = readable(&g.dev, &from)?;
         g.ctx.CopyResource(&copy, &from);
-        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-        g.ctx.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut m)).ctx("Lecture de l'image")?;
-        let (w, h, stride) = (d.Width as usize, d.Height as usize, m.RowPitch as usize);
-        let mut t = shrink(std::slice::from_raw_parts(m.pData as *const u8, stride * (h - 1) + w * 4), w, h, stride);
-        g.ctx.Unmap(&copy, 0);
-        for p in t.rgba.chunks_exact_mut(4) {
-            p.swap(0, 2);
-            p[3] = 255;
-        }
-        Ok(t)
+        read(&g.ctx, &copy, shrink)
     })
     .join()
     .map_err(|_| "image indisponible")?
@@ -325,8 +376,16 @@ struct Lane {
 }
 
 pub struct Branch {
-    lane: Arc<Lane>,
+    /// `None` : l'aperçu.
+    lane: Option<Arc<Lane>>,
     reader: Option<JoinHandle<()>>,
+}
+
+/// Ce qui reçoit les images de la capture.
+#[derive(Default)]
+struct Outputs {
+    lanes: Mutex<Vec<Arc<Lane>>>,
+    preview: Mutex<Option<Frame>>,
 }
 
 type Failed = Arc<dyn Fn(String) + Send + Sync>;
@@ -334,7 +393,7 @@ type Failed = Arc<dyn Fn(String) + Send + Sync>;
 pub struct Capture {
     pub info: Info,
     dev: ID3D11Device,
-    lanes: Arc<Mutex<Vec<Arc<Lane>>>>,
+    outputs: Arc<Outputs>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     failed: Failed,
@@ -342,7 +401,7 @@ pub struct Capture {
 
 impl Capture {
     /// Lance la capture. `failed` est appelé une seule fois si elle s'arrête sans qu'on l'ait demandé.
-    pub fn start(target: Target, fps: u32, failed: impl Fn(String) + Send + 'static) -> Res<Capture> {
+    pub fn start(target: Target, shape: Shape, failed: impl Fn(String) + Send + 'static) -> Res<Capture> {
         let once = Mutex::new(Some(failed));
         let failed: Failed = Arc::new(move |e| {
             let f = once.lock().unwrap().take();
@@ -350,12 +409,12 @@ impl Capture {
                 f(e)
             }
         });
-        let (lanes, stop): (Arc<Mutex<Vec<Arc<Lane>>>>, Arc<AtomicBool>) = Default::default();
+        let (outputs, stop): (Arc<Outputs>, Arc<AtomicBool>) = Default::default();
         let (tx, rx) = mpsc::channel();
-        let (l, s, f) = (lanes.clone(), stop.clone(), failed.clone());
+        let (o, s, f) = (outputs.clone(), stop.clone(), failed.clone());
         let thread = std::thread::Builder::new().name("capture".into()).spawn(move || {
             let mut ready = Some(tx);
-            if let Err(e) = unsafe { run(target, fps, &l, &s, &mut ready) } {
+            if let Err(e) = unsafe { run(target, shape, &o, &s, &mut ready) } {
                 match ready {
                     Some(tx) => drop(tx.send(Err(e))),
                     None => f(e),
@@ -364,7 +423,7 @@ impl Capture {
         });
         let thread = thread.map_err(|e| e.to_string())?;
         let (info, dev) = rx.recv().map_err(|_| "la capture ne démarre pas")??;
-        Ok(Capture { info, dev, lanes, stop, thread: Some(thread), failed })
+        Ok(Capture { info, dev, outputs, stop, thread: Some(thread), failed })
     }
 
     /// Ajoute un encodeur pendant que la capture tourne.
@@ -394,24 +453,36 @@ impl Capture {
             }
         });
         let reader = reader.map_err(|e| e.to_string())?;
-        self.lanes.lock().unwrap().push(lane.clone());
-        Ok(Branch { lane, reader: Some(reader) })
+        self.outputs.lanes.lock().unwrap().push(lane.clone());
+        Ok(Branch { lane: Some(lane), reader: Some(reader) })
+    }
+
+    /// Petites images pour la fenêtre.
+    pub fn add_preview(&self, frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
+        *self.outputs.preview.lock().unwrap() = Some(Box::new(frame));
+        Ok(Branch { lane: None, reader: None })
     }
 
     /// Demande une image clé tout de suite, pour qu'un enregistrement démarre sans attendre.
     pub fn force_key(&self, b: &Branch) {
-        b.lane.key.store(true, SeqCst);
+        if let Some(l) = &b.lane {
+            l.key.store(true, SeqCst);
+        }
     }
 
     pub fn remove(&self, mut b: Branch) {
-        self.lanes.lock().unwrap().retain(|l| !Arc::ptr_eq(l, &b.lane));
-        b.lane.enc.drain();
+        let Some(lane) = b.lane.take() else {
+            *self.outputs.preview.lock().unwrap() = None;
+            return;
+        };
+        self.outputs.lanes.lock().unwrap().retain(|l| !Arc::ptr_eq(l, &lane));
+        lane.enc.drain();
         // Si le pilote n'annonce jamais la fin du flux, on ne l'attend pas éternellement.
         let limit = Instant::now() + Duration::from_secs(2);
         while b.reader.as_ref().is_some_and(|r| !r.is_finished()) && Instant::now() < limit {
             std::thread::sleep(Duration::from_millis(5));
         }
-        b.lane.stop.store(true, SeqCst);
+        lane.stop.store(true, SeqCst);
         if let Some(r) = b.reader.take() {
             let _ = r.join();
         }
@@ -421,7 +492,7 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         // Les encodeurs lisent des images de la capture : ils s'arrêtent d'abord.
-        for l in self.lanes.lock().unwrap().drain(..) {
+        for l in self.outputs.lanes.lock().unwrap().drain(..) {
             l.stop.store(true, SeqCst);
         }
         self.stop.store(true, SeqCst);
@@ -433,18 +504,20 @@ impl Drop for Capture {
 
 type Ready = Option<mpsc::Sender<Res<(Info, ID3D11Device)>>>;
 
-unsafe fn run(target: Target, fps: u32, lanes: &Mutex<Vec<Arc<Lane>>>, stop: &AtomicBool, ready: &mut Ready) -> Res<()> {
+unsafe fn run(target: Target, shape: Shape, outputs: &Outputs, stop: &AtomicBool, ready: &mut Ready) -> Res<()> {
+    let (fps, lanes) = (shape.fps, &outputs.lanes);
     let mut g = Grab::open(target, true)?;
     // La taille est fixée ici. Si la fenêtre change ensuite, l'image est mise à l'échelle : un
     // fichier vidéo ne peut pas changer de taille en route.
-    let (w, h) = (g.size.Width as u32 & !1, g.size.Height as u32 & !1);
-    let mut conv = Converter::new(&g.dev, &g.ctx, g.size, w, h, fps)?;
+    let (w, h) = output_size(g.size.Width as u32, g.size.Height as u32, shape.max_height);
+    let mut conv = Converter::new(&g.dev, &g.ctx, g.size, (w, h), fps, RING, false)?;
     let _ = g.session.SetIsCursorCaptureEnabled(true);
     let half = Duration::from_nanos(500_000_000 / fps as u64);
     let _ = g.session.SetMinUpdateInterval(windows_time::TimeSpan::try_from(half).unwrap_or_default());
     let timer = Timer::new()?;
     g.session.StartCapture().ctx("Démarrage de la capture")?;
 
+    let (mut preview, mut no_preview): (Option<Preview>, bool) = (None, false);
     let mut held = None;
     let mut slot: Option<usize> = None;
     let mut start = (Instant::now(), now());
@@ -495,6 +568,24 @@ unsafe fn run(target: Target, fps: u32, lanes: &Mutex<Vec<Arc<Lane>>>, stop: &At
                 l.send(conv.outs[cur].0.as_raw(), cur, pts)?;
             }
             tick = due + 1;
+            match &*outputs.preview.lock().unwrap() {
+                Some(frame) if !no_preview => {
+                    if preview.is_none() {
+                        preview = Some(Preview::new(&g, w, h)).transpose().unwrap_or_else(|e| {
+                            log!("pas d'aperçu : {e}");
+                            None
+                        });
+                    }
+                    // Un aperçu en panne ne doit pas arrêter l'enregistrement.
+                    let r = preview.as_mut().map(|p| p.step(&g, &conv.outs[cur].0, frame));
+                    no_preview = !matches!(r, Some(Ok(())));
+                    if let Some(Err(e)) = r {
+                        log!("aperçu arrêté : {e}");
+                    }
+                }
+                Some(_) => {}
+                None => preview = None,
+            }
         }
         timer.until(start.0 + Duration::from_secs_f64(tick as f64 / fps as f64));
     }

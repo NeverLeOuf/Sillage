@@ -2,7 +2,7 @@
 
 use super::core::SavedSource;
 use super::platform;
-use super::video::{EncoderSpec, Rate};
+use super::video::{EncoderSpec, Rate, Shape};
 use crate::bits::Codec;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,7 +13,7 @@ pub fn run(source: &mut SavedSource, mut line: impl FnMut(String)) -> Result<(),
     platform::describe(&mut line);
     let (mut good, mut all) = (0, 0);
     for fps in [60, 120] {
-        let c = match platform::open(source, fps, &mut line, |_| {}) {
+        let c = match platform::open(source, Shape { fps, max_height: None }, &mut line, |_| {}) {
             Ok(c) => c,
             Err(e) => {
                 line(format!("{fps} images/s : ÉCHEC, {e}"));

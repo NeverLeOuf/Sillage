@@ -221,7 +221,7 @@ fn windows_pc() {
         println!("{} : {r:?}", c.title);
     }
     let mut saved = choose(SourceKind::Screen).unwrap().0;
-    let c = open(&mut saved, 60, |l| println!("{l}"), |e| println!("arrêt : {e}"));
+    let c = open(&mut saved, crate::engine::video::Shape { fps: 60, max_height: Some(720) }, |l| println!("{l}"), |e| println!("arrêt : {e}"));
     println!("capture : {:?}", c.map(|c| c.info.clone()));
     let heard: Arc<Mutex<[usize; 3]>> = Arc::default();
     let h = heard.clone();

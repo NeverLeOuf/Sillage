@@ -12,6 +12,7 @@ pub mod video;
 
 use super::api::{Choice, SourceKind, Thumbnail};
 use super::core::SavedSource;
+use super::video::Shape;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::Once;
@@ -72,13 +73,13 @@ pub fn take(id: u64) -> Res<(SavedSource, Option<Thumbnail>)> {
 fn keep(t: Target) -> Res<(SavedSource, Option<Thumbnail>)> {
     // Une image manquante n'empêche pas d'enregistrer.
     let image = video::thumbnail(t).inspect_err(|e| crate::log!("pas d'aperçu : {e}")).ok();
-    Ok((SavedSource { kind: t.kind(), token: Some(t.token()) }, image))
+    Ok((SavedSource { kind: t.kind(), token: Some(t.token()), name: t.name() }, image))
 }
 
-pub fn open(saved: &mut SavedSource, fps: u32, _: impl FnMut(String), failed: impl Fn(String) + Clone + Send + 'static) -> Res<video::Capture> {
+pub fn open(saved: &mut SavedSource, shape: Shape, _: impl FnMut(String), failed: impl Fn(String) + Clone + Send + 'static) -> Res<video::Capture> {
     let t = Target::find(saved.kind, saved.token.as_deref())?;
-    saved.token = Some(t.token());
-    video::Capture::start(t, fps, failed)
+    (saved.token, saved.name) = (Some(t.token()), t.name());
+    video::Capture::start(t, shape, failed)
 }
 
 /// Temps de processeur déjà utilisé par le programme, en secondes.

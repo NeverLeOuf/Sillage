@@ -14,13 +14,13 @@ pub fn main() {
         Some("son") => sound_test(),
         Some("moteur") => engine_script(args.into_iter().skip(1)),
         Some("test") => {
-            if let Err(e) = check::run(&mut SavedSource { kind: SourceKind::Screen, token: None }, |l| println!("{l}")) {
+            if let Err(e) = check::run(&mut SavedSource { kind: SourceKind::Screen, token: None, name: None }, |l| println!("{l}")) {
                 println!("ÉCHEC : {e}");
             }
         }
         Some("essai") => {
             println!("1/2. Choisissez l'écran du jeu dans la fenêtre du bureau. Durée : 40 secondes.\n");
-            if let Err(e) = check::run(&mut SavedSource { kind: SourceKind::Screen, token: None }, |l| println!("{l}")) {
+            if let Err(e) = check::run(&mut SavedSource { kind: SourceKind::Screen, token: None, name: None }, |l| println!("{l}")) {
                 println!("ÉCHEC : {e}");
             }
             println!("\n2/2. Choisissez maintenant la fenêtre d'un jeu ou d'une vidéo avec du son. Parlez un peu : 12 secondes.\n");
@@ -79,18 +79,31 @@ fn engine_script(words: impl Iterator<Item = String>) {
             "sans-clips" => Command::SetReplay(false),
             "clip" => Command::SaveClip(None),
             "clip-court" => Command::SaveClip(Some(2)),
+            "apercu" => Command::SetPreview(true),
+            "sans-apercu" => Command::SetPreview(false),
             "test" => Command::Check,
             "stream" => Command::StartStream,
             "fin-stream" => Command::StopStream,
+            w if w.starts_with("image=") => {
+                if let Some(t) = e.preview() {
+                    let mut ppm = format!("P6 {} {} 255\n", t.width, t.height).into_bytes();
+                    ppm.extend(t.rgba.chunks(4).flat_map(|p| &p[..3]));
+                    let _ = std::fs::write(&w[6..], ppm);
+                }
+                continue;
+            }
             w => {
                 if let Ok(s) = w.parse::<f64>() {
                     std::thread::sleep(Duration::from_secs_f64(s));
                     let s = e.state();
+                    println!("aperçu {:?}", e.preview());
                     println!("{:?}\n  {:?}\n  {:?}\n  {:?}\n  niveaux {:.2?}, alerte {:?}", s.source, s.recording, s.replay, s.stream, s.levels, s.alert);
                     continue;
                 }
                 match w.split_once('=') {
                     Some(("codec", v)) => set.codec = Codec::parse(v).unwrap_or(set.codec),
+                    Some(("debit", v)) => (set.quality, set.record_kbps) = (Quality::Custom, v.parse().unwrap_or(set.record_kbps)),
+                    Some(("hauteur", v)) => set.max_height = v.parse().ok(),
                     Some(("fps", v)) => set.fps = v.parse().unwrap_or(set.fps),
                     Some(("url", v)) => (set.service, set.stream_url) = (Service::Custom, v.into()),
                     Some(("cle", v)) => set.stream_key = v.into(),

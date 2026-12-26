@@ -9,6 +9,7 @@ pub mod video;
 
 use super::api::{Choice, SourceKind, Thumbnail};
 use super::core::SavedSource;
+use super::video::Shape;
 use portal::Portal;
 pub use portal::clip_shortcut;
 
@@ -20,7 +21,7 @@ pub fn prepare() {}
 /// Laisse l'utilisateur choisir dans la fenêtre du bureau.
 pub fn choose(kind: SourceKind) -> Res<(SavedSource, Option<Thumbnail>)> {
     let p = Portal::open(kind, None)?;
-    Ok((SavedSource { kind, token: p.token.clone() }, video::thumbnail(&p)))
+    Ok((SavedSource { kind, token: p.token.clone(), name: None }, video::thumbnail(&p)))
 }
 
 /// Wayland ne donne pas la liste des fenêtres aux applications : [`choose`] ouvre celle du bureau.
@@ -33,13 +34,13 @@ pub fn take(_: u64) -> Res<(SavedSource, Option<Thumbnail>)> {
 }
 
 /// Lance la capture. Le jeton de `saved` ne sert qu'une fois : il change à chaque appel.
-pub fn open(saved: &mut SavedSource, fps: u32, mut note: impl FnMut(String), failed: impl Fn(String) + Clone + Send + 'static) -> Res<video::Capture> {
+pub fn open(saved: &mut SavedSource, shape: Shape, mut note: impl FnMut(String), failed: impl Fn(String) + Clone + Send + 'static) -> Res<video::Capture> {
     video::init()?;
     let gpu = video::Gpu::find()?;
     let mut attempt = |direct| {
         let p = Portal::open(saved.kind, saved.token.as_deref())?;
         saved.token = p.token.clone();
-        video::Capture::start(p, &gpu, fps, direct, failed.clone())
+        video::Capture::start(p, &gpu, shape, direct, failed.clone())
     };
     match attempt(true) {
         Err(e) if !e.contains("choisi") => {

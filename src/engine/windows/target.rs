@@ -66,6 +66,12 @@ impl Target {
         }
     }
 
+    /// Nom à afficher.
+    pub fn name(self) -> Option<String> {
+        let c = list(self.kind()).into_iter().find(|c| Target::from_id(c.id) == Some(self))?;
+        Some(if c.app.is_empty() { c.title } else { format!("{} ({})", c.title, c.app) })
+    }
+
     /// La fenêtre d'un jeu relancé a un nouveau numéro : on la retrouve par le nom du programme.
     pub fn find(kind: SourceKind, token: Option<&str>) -> Result<Target, String> {
         let token = token.unwrap_or("");
