@@ -448,9 +448,16 @@ impl App {
             return;
         }
         let service = service_name(self.draft.service);
-        if self.draft.stream_key.is_empty() {
-            ui.label(small(format!("Il manque votre clé {service}.")));
-            if ui.add(wide_button("Ajouter la clé", wide)).clicked() {
+        let missing = if self.draft.stream_key.is_empty() {
+            Some(("la clé", "Ajouter la clé"))
+        } else if needs_url(self.draft.service) && self.draft.stream_url.trim().is_empty() {
+            Some(("l'adresse", "Ajouter l'adresse"))
+        } else {
+            None
+        };
+        if let Some((what, add)) = missing {
+            ui.label(small(format!("Il manque {what} de {service}.")));
+            if ui.add(wide_button(add, wide)).clicked() {
                 self.open_stream_settings();
             }
             return;
@@ -588,10 +595,15 @@ pub fn rate(ui: &mut Ui, kbps: &mut u32) {
     ui.label(small(format!("{} par heure", size(*kbps as u64 * 450_000))));
 }
 
+pub fn needs_url(s: Service) -> bool {
+    matches!(s, Service::Kick | Service::Custom)
+}
+
 pub fn service_name(s: Service) -> &'static str {
     match s {
         Service::Twitch => "Twitch",
         Service::YouTube => "YouTube",
+        Service::Kick => "Kick",
         Service::Custom => "votre serveur",
     }
 }

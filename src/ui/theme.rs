@@ -45,6 +45,7 @@ pub mod icon {
     pub const CAMERA: &str = "\u{E4DA}";
     pub const IMAGE: &str = "\u{E2CA}";
     pub const TEXT: &str = "\u{E48A}";
+    pub const CUT: &str = "\u{EAE0}";
     pub const STOP: &str = "\u{E46C}";
     pub const RECORD: &str = "\u{E3EE}";
     pub const TRASH: &str = "\u{E4A6}";

@@ -193,16 +193,18 @@ impl App {
         ui.add_space(8.0);
         let d = &mut self.draft;
         setting(ui, "Plateforme", "", |ui| {
-            segments(ui, &mut d.service, &[(Service::Twitch, "Twitch"), (Service::YouTube, "YouTube"), (Service::Custom, "Autre serveur")])
+            segments(ui, &mut d.service, &[(Service::Twitch, "Twitch"), (Service::YouTube, "YouTube"), (Service::Kick, "Kick"), (Service::Custom, "Autre serveur")])
         });
-        if d.service == Service::Custom {
-            setting(ui, "Adresse du serveur", "Elle commence par rtmp:// ou rtmps://", |ui| {
+        if super::capture::needs_url(d.service) {
+            let help = if d.service == Service::Kick { "Kick la donne à côté de la clé." } else { "Elle commence par rtmp:// ou rtmps://" };
+            setting(ui, "Adresse du serveur", help, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut d.stream_url).desired_width(300.0))
             });
         }
         let page = match d.service {
             Service::Twitch => Some("https://dashboard.twitch.tv/settings/stream"),
             Service::YouTube => Some("https://studio.youtube.com/channel/UC/livestreaming"),
+            Service::Kick => Some("https://dashboard.kick.com/channel/stream"),
             Service::Custom => None,
         };
         setting(ui, "Clé de stream", "Gardée sur ce PC seulement. Ne la montrez à personne.", |ui| {
@@ -225,9 +227,37 @@ impl App {
         let help = match d.service {
             Service::Twitch => "6 000 kb/s recommandés, en H.264. Gardez une marge : la moitié de votre débit montant au plus.",
             Service::YouTube => "12 000 kb/s recommandés en 1080p, avec l'encodeur choisi dans Image.",
+            Service::Kick => "8 000 kb/s au plus, en H.264. Gardez une marge : la moitié de votre débit montant au plus.",
             Service::Custom => "En H.264. Demandez au serveur le débit qu'il accepte.",
         };
         setting(ui, "Débit", help, |ui| ui.add(egui::DragValue::new(&mut d.stream_kbps).range(500..=50_000).speed(50).suffix(" kb/s")));
+        if self.draft.service == Service::Twitch {
+            self.stream_test(ui);
+        }
+    }
+
+    fn stream_test(&mut self, ui: &mut Ui) {
+        let test = self.state.stream_test.clone();
+        let running = test.as_ref().is_some_and(|t| t.running);
+        let ready = !running && !self.draft.stream_key.is_empty() && self.state.source.is_some() && self.state.stream.is_none() && !self.state.busy;
+        setting(ui, "Tester la connexion", "Envoie 15 secondes à Twitch sans passer en direct : personne ne voit rien.", |ui| {
+            if ui.add_enabled(ready, Button::new("Tester")).on_disabled_hover_text("Il faut une clé, une source, et aucun direct en cours.").clicked() {
+                self.send(Command::TestStream);
+            }
+            if running {
+                ui.add(egui::Spinner::new().size(14.0));
+            }
+        });
+        if let Some(t) = test {
+            let (color, text) = if t.running {
+                (theme::DIM, format!("Envoi en cours, {} kb/s", t.kbps))
+            } else if t.ok {
+                (theme::GREEN, format!("La connexion suit : {} kb/s, sans perte.", t.kbps))
+            } else {
+                (theme::AMBER, format!("La connexion ne suit pas : {} kb/s, {} image{} non envoyée{}. Baissez le débit.", t.kbps, t.dropped, plural(t.dropped), plural(t.dropped)))
+            };
+            ui.label(RichText::new(text).color(color));
+        }
     }
 
     fn key_settings(&mut self, ui: &mut Ui) {
@@ -306,6 +336,16 @@ impl App {
             }
             if self.draft.folder.is_some() && ui.button("Par défaut").clicked() {
                 self.draft.folder = None;
+            }
+        });
+        let mut limited = self.draft.max_gb.is_some();
+        let help = "Au-delà, Sillage efface pour de bon les vidéos les plus anciennes, clips compris. Celles que vous avez renommées sont gardées.";
+        setting(ui, "Limiter la place des vidéos", help, |ui| {
+            if switch(ui, &mut limited, "Limiter la place").changed() {
+                self.draft.max_gb = limited.then_some(200);
+            }
+            if let Some(gb) = &mut self.draft.max_gb {
+                ui.add(egui::DragValue::new(gb).range(5..=100_000).suffix(" Go"));
             }
         });
         let help = "L'icône près de l'horloge permet de rouvrir la fenêtre ou de quitter. La fenêtre fermée n'utilise ni le processeur ni la carte graphique.";

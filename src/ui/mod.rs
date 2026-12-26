@@ -99,6 +99,7 @@ struct Seen {
     clip: Option<PathBuf>,
     recording: Option<PathBuf>,
     screenshot: Option<PathBuf>,
+    export: Option<PathBuf>,
 }
 
 impl Shared {
@@ -134,7 +135,7 @@ impl Shared {
             self.waves.lock().unwrap().levels.clear();
         }
 
-        let new = Seen { shows: s.show_requests, clip: s.last_clip.clone(), recording: s.last_recording.clone(), screenshot: s.last_screenshot.clone() };
+        let new = Seen { shows: s.show_requests, clip: s.last_clip.clone(), recording: s.last_recording.clone(), screenshot: s.last_screenshot.clone(), export: s.last_export.clone() };
         let old = std::mem::replace(&mut *self.seen.lock().unwrap(), new.clone());
         if new.shows != old.shows {
             self.wish(Wish::Show);

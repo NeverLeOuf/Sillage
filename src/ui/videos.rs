@@ -3,6 +3,7 @@
 use super::theme::{self, icon};
 use super::widgets::*;
 use super::{system, thumbs, App};
+use crate::engine::api::Command;
 use eframe::egui::{self, vec2, Align, Button, Color32, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -13,12 +14,13 @@ use std::time::{Duration, SystemTime};
 pub struct Videos {
     list: Vec<Video>,
     /// Dossier et dernières vidéos au moment de la lecture : s'ils changent, on relit.
-    read_for: Option<[Option<PathBuf>; 3]>,
+    read_for: Option<[Option<PathBuf>; 4]>,
     reading: Option<mpsc::Receiver<Vec<Video>>>,
     search: String,
     filter: Filter,
     renaming: Option<(PathBuf, String)>,
     deleting: Option<PathBuf>,
+    cutting: Option<Cutting>,
     error: Option<String>,
 }
 
@@ -46,6 +48,15 @@ enum Image {
     Unread,
     None,
     Ready(egui::TextureHandle),
+}
+
+/// Vidéo en train d'être coupée, et bornes gardées, en secondes.
+struct Cutting {
+    path: PathBuf,
+    length: f32,
+    keep: [f32; 2],
+    /// Borne tirée à la souris.
+    held: Option<usize>,
 }
 
 /// Durée écrite dans l'en-tête `mvhd`, sans lire le reste du fichier.
@@ -129,12 +140,13 @@ enum Act {
     Reveal(PathBuf),
     Rename(PathBuf, String),
     Delete(PathBuf),
+    Cut(PathBuf, f32),
 }
 
 impl App {
     fn load_videos(&mut self, ctx: &egui::Context) {
         let folder = self.folder();
-        let now = [Some(folder.clone()), self.state.last_clip.clone(), self.state.last_recording.clone()];
+        let now = [Some(folder.clone()), self.state.last_clip.clone(), self.state.last_recording.clone(), self.state.last_export.clone()];
         let v = &mut self.videos;
         if let Some(list) = v.reading.as_ref().and_then(|r| r.try_recv().ok()) {
             (v.list, v.reading) = (list, None);
@@ -220,8 +232,10 @@ impl App {
             Some(Act::Reveal(p)) => system::reveal(&p),
             Some(Act::Rename(p, n)) => self.videos.renaming = Some((p, n)),
             Some(Act::Delete(p)) => self.videos.deleting = Some(p),
+            Some(Act::Cut(path, length)) => self.videos.cutting = Some(Cutting { path, length, keep: [0.0, length], held: None }),
             None => {}
         }
+        self.cut_box(&ctx);
         self.rename_box(&ctx);
         self.delete_box(&ctx);
     }
@@ -259,6 +273,46 @@ impl App {
         }
     }
 
+    fn cut_box(&mut self, ctx: &egui::Context) {
+        let Some(mut c) = self.videos.cutting.take() else { return };
+        let mut done = false;
+        let modal = dialog(egui::Id::unique("couper")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(RichText::new("Garder un passage").heading());
+            ui.horizontal(|ui| {
+                ui.label(dim("Repérez les temps dans votre lecteur."));
+                if ui.link("Lire la vidéo").clicked() {
+                    system::open(&c.path);
+                }
+            });
+            ui.add_space(6.0);
+            cut_bar(ui, &mut c);
+            ui.horizontal(|ui| {
+                let [from, to] = &mut c.keep;
+                ui.label("De");
+                ui.add(time(from).range(0.0..=(*to - 1.0).max(0.0)));
+                ui.label("à");
+                ui.add(time(to).range((*from + 1.0).min(c.length)..=c.length));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(title(format!("Durée {}", clock((*to - *from).round() as u64)))));
+            });
+            ui.label(small("Sans perte de qualité, dans un nouveau fichier. L'original reste. Le début peut reculer de 2 secondes au plus."));
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let whole = c.keep == [0.0, c.length];
+                ui.add_enabled_ui(!whole && !self.state.exporting, |ui| {
+                    done = strong(ui, with_icon(icon::CUT, "Garder ce passage"), theme::KEEP, theme::KEEP_HOVER, vec2(160.0, 28.0)).clicked();
+                });
+                ui.button("Annuler").clicked()
+            })
+            .inner
+        });
+        if done {
+            self.send(Command::Cut { path: c.path, start: c.keep[0], end: c.keep[1] });
+        } else if !modal.inner && !modal.should_close() {
+            self.videos.cutting = Some(c);
+        }
+    }
+
     fn delete_box(&mut self, ctx: &egui::Context) {
         let Some(path) = self.videos.deleting.take() else { return };
         let mut sure = false;
@@ -284,6 +338,37 @@ impl App {
         } else if !modal.inner && !modal.should_close() {
             self.videos.deleting = Some(path);
         }
+    }
+}
+
+/// Champ de temps, montré et tapé comme « 1:05 ».
+fn time(v: &mut f32) -> egui::DragValue<'_> {
+    egui::DragValue::new(v).speed(0.1).custom_formatter(|n, _| clock(n.round() as u64)).custom_parser(parse_time)
+}
+
+/// Lit « 65 », « 1:05 » ou « 1:02:03 ».
+fn parse_time(text: &str) -> Option<f64> {
+    text.split(':').try_fold(0.0, |t, part| Some(t * 60.0 + part.trim().replace(',', ".").parse::<f64>().ok()?))
+}
+
+fn cut_bar(ui: &mut Ui, c: &mut Cutting) {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click_and_drag());
+    let length = c.length.max(0.1);
+    let x = |t: f32| rect.left() + rect.width() * t / length;
+    if let Some(p) = r.interact_pointer_pos() {
+        let t = ((p.x - rect.left()) / rect.width() * length).clamp(0.0, length);
+        let near = if (t - c.keep[0]).abs() <= (t - c.keep[1]).abs() { 0 } else { 1 };
+        let held = *c.held.get_or_insert(near);
+        c.keep[held] = if held == 0 { t.min(c.keep[1] - 1.0).max(0.0) } else { t.max(c.keep[0] + 1.0).min(length) };
+    } else {
+        c.held = None;
+    }
+    let r = r.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    let p = ui.painter();
+    p.rect(rect, 3, theme::FIELD, Stroke::new(1.0, if r.has_focus() { theme::TEXT } else { theme::LINE }), StrokeKind::Inside);
+    p.rect_filled(Rect::from_x_y_ranges(x(c.keep[0])..=x(c.keep[1]), rect.y_range()), 0, theme::KEPT);
+    for t in c.keep {
+        p.rect_filled(Rect::from_center_size(egui::pos2(x(t).clamp(rect.left() + 2.0, rect.right() - 2.0), rect.center().y), vec2(4.0, rect.height())), 2, Color32::WHITE);
     }
 }
 
@@ -339,6 +424,11 @@ fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2) -> Option<Act> {
             if icon_button(ui, icon::PENCIL, color, "Renommer").clicked() {
                 act = Some(Act::Rename(v.path.clone(), v.name.clone()));
             }
+            if let Some(s) = v.seconds.filter(|s| *s > 2.0) {
+                if icon_button(ui, icon::CUT, color, "Garder un passage").clicked() {
+                    act = Some(Act::Cut(v.path.clone(), s as f32));
+                }
+            }
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
                 ui.add(egui::Label::new(&v.name).truncate());
@@ -349,6 +439,11 @@ fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2) -> Option<Act> {
     r.context_menu(|ui| {
         if ui.button(with_icon(icon::PLAY, "Lire")).clicked() {
             act = Some(Act::Open(v.path.clone()));
+        }
+        if let Some(s) = v.seconds.filter(|s| *s > 2.0) {
+            if ui.button(with_icon(icon::CUT, "Garder un passage…")).clicked() {
+                act = Some(Act::Cut(v.path.clone(), s as f32));
+            }
         }
         if ui.button(with_icon(icon::FOLDER, "Montrer dans le dossier")).clicked() {
             act = Some(Act::Reveal(v.path.clone()));
@@ -386,6 +481,14 @@ mod tests {
         std::fs::write(&path, b"\0\0\0\x02moov").unwrap();
         assert_eq!(duration(&path), None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reads_typed_times() {
+        assert_eq!(parse_time("65"), Some(65.0));
+        assert_eq!(parse_time("1:05"), Some(65.0));
+        assert_eq!(parse_time("1:02:03"), Some(3723.0));
+        assert_eq!(parse_time("bientôt"), None);
     }
 
     #[test]
