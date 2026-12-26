@@ -30,7 +30,7 @@ class Base(dbus.service.Object):
         def go(): r.Response(0, dbus.Dictionary(d, signature='sv')); r.remove_from_connection()
         GLib.timeout_add(50, go); return dbus.ObjectPath(path)
 class Keys(Base):
-    # Accorde les touches demandées, puis appuie sur « repère » toutes les 2 secondes.
+    # Accorde les touches demandées. Avec REPERE=1, appuie sur « repère » toutes les 2 secondes.
     @dbus.service.method(K, in_signature='a{sv}', out_signature='o', sender_keyword='s')
     def CreateSession(self, o, s=None):
         p = f"/org/freedesktop/portal/desktop/session/{s[1:].replace('.', '_')}/{o['session_handle_token']}"
@@ -39,7 +39,7 @@ class Keys(Base):
     def BindShortcuts(self, h, wanted, w, o, s=None):
         print('raccourcis', [(str(i), str(d.get('preferred_trigger', ''))) for i, d in wanted], flush=True)
         got = [dbus.Struct((i, dbus.Dictionary({'description': d['description'], 'trigger_description': d.get('preferred_trigger', '')}, signature='sv')), signature='sa{sv}') for i, d in wanted]
-        GLib.timeout_add(2000, lambda: self.Activated(h, 'mark', 0, {}) or True)
+        if os.environ.get('REPERE'): GLib.timeout_add(2000, lambda: self.Activated(h, 'mark', 0, {}) or True)
         return self.reply(s, o, {'shortcuts': dbus.Array(got, signature='(sa{sv})')})
     @dbus.service.signal(K, signature='osta{sv}')
     def Activated(self, h, i, t, o): pass

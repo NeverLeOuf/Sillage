@@ -106,6 +106,8 @@ pub fn devices() -> Found {
                 let Some(p) = g.props.filter(|_| g.type_ == ObjectType::Node) else { return };
                 let id = p.get("node.name").unwrap_or("");
                 match p.get("media.class") {
+                    // Un partage d'écran en cours est aussi une source vidéo, mais pas une caméra.
+                    Some("Video/Source") if p.get("device.api").is_none() && p.get("media.role") != Some("Camera") => {}
                     Some(class @ ("Audio/Source" | "Audio/Source/Virtual" | "Video/Source")) => {
                         let name = p.get("node.description").or(p.get("node.nick")).unwrap_or(id);
                         let d = Device { id: id.into(), name: name.into() };
