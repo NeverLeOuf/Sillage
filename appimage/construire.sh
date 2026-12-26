@@ -21,7 +21,7 @@ patchelf --set-rpath '$ORIGIN' $U/lib/*.so*; patchelf --set-rpath '$ORIGIN/..' $
 # plus récente que celle de la compilation convient toujours.
 strip --strip-unneeded $U/bin/* $U/lib/*.so* $U/lib/gstreamer-1.0/*.so 2>/dev/null || true
 cp $here/FDK-AAC.txt $U/share/licenses/
-cp $here/../assets/DejaVu-licence.txt $U/share/licenses/
+cp $here/../assets/LICENCES-POLICES.txt $U/share/licenses/
 cp $P/{GStreamer-LGPL,PipeWire-MIT,SOURCES}.txt $U/share/licenses/
 cp /usr/share/doc/liborc-0.4-0t64/copyright $U/share/licenses/liborc.txt
 cp $here/sillage.png $D/; ln -s sillage.png $D/.DirIcon

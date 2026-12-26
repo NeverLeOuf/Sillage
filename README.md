@@ -66,4 +66,4 @@ CAMERA=jpeg dbus-run-session tests/moteur.sh tests/fenetre.sh        # vraie fen
 
 **Publier une version :** changez le numéro dans `Cargo.toml`, ajoutez `notes/vX.Y.Z.md`, puis envoyez sur `main`. GitHub publie alors les fichiers Linux et Windows ensemble.
 
-`src/engine/windows/amf_sys.rs` est généré à partir des en-têtes AMF d'AMD, sous licence MIT (voir `LICENCE-AMF.txt`). La police DejaVu Sans, utilisée pour les textes des scènes, a sa licence dans `assets/`.
+`src/engine/windows/amf_sys.rs` est généré à partir des en-têtes AMF d'AMD, sous licence MIT (voir `LICENCE-AMF.txt`). Les licences des polices sont dans `assets/LICENCES-POLICES.txt`.

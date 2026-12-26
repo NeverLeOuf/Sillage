@@ -12,6 +12,6 @@ cargo build --locked --release --target $w
 mkdir -p "$d" "$t/sillage-windows"
 appimage/construire.sh target/release/sillage "$c" "$d/Sillage-v$v-x86_64.AppImage"
 cp target/$w/release/sillage.exe "$t/sillage-windows/"
-for f in LISEZMOI.txt LICENCE-AMF.txt; do (printf '\xef\xbb\xbf'; sed 's/\r*$/\r/' $f) > "$t/sillage-windows/$f"; done
+for f in LISEZMOI.txt LICENCE-AMF.txt assets/LICENCES-POLICES.txt; do (printf '\xef\xbb\xbf'; sed 's/\r*$/\r/' $f) > "$t/sillage-windows/$(basename $f)"; done
 (cd "$t" && python3 -m zipfile -c "$d/sillage-windows-v$v.zip" sillage-windows/)
 rm -r "$t"; ls -l "$d"
