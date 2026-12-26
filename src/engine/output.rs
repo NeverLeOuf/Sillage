@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
 /// Image encodée et datée (horloge monotone, en nanosecondes).
@@ -107,7 +107,8 @@ impl Muxer {
     }
 
     /// Termine le fichier et rend le nombre d'images.
-    pub fn finish(mut self) -> std::io::Result<usize> {
+    pub fn finish(mut self, marks: Vec<f32>) -> std::io::Result<usize> {
+        self.out.marks = marks;
         if let Some((_, s)) = self.held.take() {
             self.put(&s, 1)?;
         }
@@ -123,6 +124,8 @@ pub struct FileOutput {
     pub path: PathBuf,
     tx: Option<mpsc::Sender<Packet>>,
     bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Repères, en secondes depuis le début du fichier.
+    pub marks: Arc<Mutex<Vec<f32>>>,
     thread: Option<JoinHandle<Result<usize, String>>>,
 }
 
@@ -132,14 +135,17 @@ impl FileOutput {
         let (tx, rx) = mpsc::channel::<Packet>();
         let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let count = bytes.clone();
+        let marks: Arc<Mutex<Vec<f32>>> = Arc::default();
+        let list = marks.clone();
         let thread = std::thread::spawn(move || {
             for p in rx {
                 m.write(&p).map_err(|e| e.to_string())?;
                 count.store(m.bytes(), std::sync::atomic::Ordering::Relaxed);
             }
-            m.finish().map_err(|e| e.to_string())
+            let list = list.lock().unwrap().clone();
+            m.finish(list).map_err(|e| e.to_string())
         });
-        Ok(FileOutput { path, tx: Some(tx), bytes, thread: Some(thread) })
+        Ok(FileOutput { path, tx: Some(tx), bytes, marks, thread: Some(thread) })
     }
 
     pub fn send(&self, p: &Packet) {
@@ -244,13 +250,15 @@ pub fn keep_last(packets: &mut Vec<Packet>, from: i64) {
     }
 }
 
-pub fn write_clip(path: &Path, f: &Format, packets: &[Packet]) -> Result<(), String> {
+/// `marks` : dates des repères ; ceux d'avant le clip sont ignorés.
+pub fn write_clip(path: &Path, f: &Format, packets: &[Packet], marks: &[i64]) -> Result<(), String> {
     let run = || -> std::io::Result<usize> {
         let mut m = Muxer::create(path, f)?;
         for p in packets {
             m.write(p)?;
         }
-        m.finish()
+        let first = m.first.unwrap_or(0);
+        m.finish(marks.iter().filter(|t| **t >= first).map(|t| (t - first) as f32 / 1e9).collect())
     };
     match run() {
         Ok(0) => {

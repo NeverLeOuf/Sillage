@@ -43,6 +43,17 @@ pub struct Shape {
     pub max_height: Option<u32>,
 }
 
+/// Écrit une image PNG.
+pub fn write_png(path: &std::path::Path, t: &Thumbnail) -> Result<(), String> {
+    let run = || -> Result<(), png::EncodingError> {
+        let mut e = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), t.width, t.height);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header()?.write_image_data(&t.rgba)
+    };
+    run().map_err(|e| format!("image non écrite : {e}"))
+}
+
 /// Taille de l'aperçu : 960 pixels de large au plus, dimensions paires.
 pub fn preview_size(w: u32, h: u32) -> (u32, u32) {
     let pw = w.min(960).max(2) & !1;

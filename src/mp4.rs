@@ -42,6 +42,8 @@ pub struct Mp4Writer<W: Write + Seek> {
     entries: Vec<Entry>,
     seq: u32,
     audio: Vec<Audio>,
+    /// Chapitres, en secondes.
+    pub marks: Vec<f32>,
 }
 
 fn bx(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
@@ -117,7 +119,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
         Mp4Writer {
             out, codec, width, height, fps,
             pos: 0, placeholder: 0, headers: vec![], started: false,
-            pending: vec![], entries: vec![], seq: 0, audio: vec![],
+            pending: vec![], entries: vec![], seq: 0, audio: vec![], marks: vec![],
         }
     }
 
@@ -379,6 +381,21 @@ impl<W: Write + Seek> Mp4Writer<W> {
             trex.extend(full(b"trex", 0, &[id, 1, AUDIO_BLOCK, 0, 0]));
         }
         let mvex = if fragmented { bx(b"mvex", &[&trex]) } else { vec![] };
-        bx(b"moov", &[&full(b"mvhd", 0, &mvhd), &traks, &mvex])
+        let udta = if fragmented || self.marks.is_empty() { vec![] } else { self.chapters() };
+        bx(b"moov", &[&full(b"mvhd", 0, &mvhd), &traks, &mvex, &udta])
+    }
+
+    /// Chapitres au format « Nero », lus par VLC, mpv et ffmpeg. 255 au plus.
+    fn chapters(&self) -> Vec<u8> {
+        let mut all = vec![(0.0, "Début".to_string())];
+        all.extend(self.marks.iter().take(254).enumerate().map(|(i, m)| (*m, format!("Repère {}", i + 1))));
+        let mut v = be32(&[0x0100_0000, 0]);
+        v.push(all.len() as u8);
+        for (at, name) in all {
+            v.extend(((at as f64 * 1e7) as u64).to_be_bytes());
+            v.push(name.len() as u8);
+            v.extend(name.as_bytes());
+        }
+        bx(b"udta", &[&bx(b"chpl", &[&v])])
     }
 }

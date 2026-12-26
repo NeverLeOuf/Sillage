@@ -11,7 +11,7 @@ use super::api::{Choice, SourceKind, Thumbnail};
 use super::core::SavedSource;
 use super::video::Shape;
 use portal::Portal;
-pub use portal::clip_shortcut;
+pub use portal::{shortcuts, Keys, Shortcuts};
 
 type Res<T> = Result<T, String>;
 
@@ -56,6 +56,23 @@ pub fn cpu_seconds() -> f64 {
     let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let f: Vec<f64> = s.rsplit(')').next().unwrap_or("").split_whitespace().map(|x| x.parse().unwrap_or(0.0)).collect();
     (f.get(11).unwrap_or(&0.0) + f.get(12).unwrap_or(&0.0)) / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64
+}
+
+/// Temps passé par le circuit vidéo de la carte pour nous, en secondes. `None` si le pilote ne le dit pas.
+pub fn encoder_seconds() -> Option<f64> {
+    let mut seen = std::collections::BTreeMap::new();
+    for f in std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten() {
+        let Ok(text) = std::fs::read_to_string(f.path()) else { continue };
+        let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string());
+        // Plusieurs descripteurs peuvent désigner le même client.
+        let Some(client) = get("drm-client-id:") else { continue };
+        // Les cartes récentes n'ont qu'un compteur pour encoder et décoder.
+        let ns = |v: String| v.split_whitespace().next().and_then(|n| n.parse::<u64>().ok());
+        if let Some(n) = get("drm-engine-enc:").and_then(ns) {
+            seen.insert(client, n);
+        }
+    }
+    (!seen.is_empty()).then(|| seen.values().sum::<u64>() as f64 / 1e9)
 }
 
 /// Ce qu'il faut savoir du PC pour comprendre un échec.

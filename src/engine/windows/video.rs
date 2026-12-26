@@ -10,7 +10,7 @@ use super::{Ctx, Res};
 use crate::bits::to_sample;
 use crate::engine::api::Thumbnail;
 use crate::engine::output::Picture;
-use crate::engine::video::{output_size, preview_size, shrink, EncoderSpec, Info, Shape, PREVIEW_FPS};
+use crate::engine::video::{output_size, shrink, EncoderSpec, Info, Shape, PREVIEW_FPS};
 use crate::log;
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
@@ -305,10 +305,17 @@ unsafe fn read(ctx: &ID3D11DeviceContext, t: &ID3D11Texture2D, f: impl FnOnce(&[
     Ok(t2)
 }
 
-type Frame = Box<dyn Fn(Thumbnail) + Send + Sync>;
+/// Qui veut des images réduites, et de quelle taille.
+struct View {
+    size: (u32, u32),
+    frame: Box<dyn Fn(Thumbnail) + Send + Sync>,
+}
 
 /// Aperçu : la carte réduit l'image, et le processeur la lit un tour plus tard pour ne jamais l'attendre.
 struct Preview {
+    view: Arc<View>,
+    /// En panne : on ne réessaie pas à chaque image.
+    broken: bool,
     conv: Converter,
     copy: ID3D11Texture2D,
     pending: bool,
@@ -316,20 +323,20 @@ struct Preview {
 }
 
 impl Preview {
-    unsafe fn new(g: &Grab, w: u32, h: u32) -> Res<Preview> {
+    unsafe fn new(g: &Grab, w: u32, h: u32, view: Arc<View>) -> Res<Preview> {
         let size = SizeInt32 { Width: w as i32, Height: h as i32 };
-        let conv = Converter::new(&g.dev, &g.ctx, size, preview_size(w, h), PREVIEW_FPS, 1, true)?;
+        let conv = Converter::new(&g.dev, &g.ctx, size, view.size, PREVIEW_FPS, 1, true)?;
         let copy = readable(&g.dev, &conv.outs[0].0)?;
-        Ok(Preview { conv, copy, pending: false, next: Instant::now() })
+        Ok(Preview { view, broken: false, conv, copy, pending: false, next: Instant::now() })
     }
 
-    unsafe fn step(&mut self, g: &Grab, from: &ID3D11Texture2D, frame: &Frame) -> Res<()> {
+    unsafe fn step(&mut self, g: &Grab, from: &ID3D11Texture2D) -> Res<()> {
         if Instant::now() < self.next {
             return Ok(());
         }
         self.next = Instant::now() + Duration::from_micros(1_000_000 / PREVIEW_FPS as u64 - 2_000);
         if self.pending {
-            frame(read(&g.ctx, &self.copy, |data, w, h, stride| {
+            (self.view.frame)(read(&g.ctx, &self.copy, |data, w, h, stride| {
                 let rgba = (0..h).flat_map(|y| &data[y * stride..y * stride + w * 4]).copied().collect();
                 Thumbnail { width: w as u32, height: h as u32, rgba }
             })?);
@@ -376,8 +383,9 @@ struct Lane {
 }
 
 pub struct Branch {
-    /// `None` : l'aperçu.
+    /// L'un ou l'autre.
     lane: Option<Arc<Lane>>,
+    view: Option<Arc<View>>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -385,7 +393,7 @@ pub struct Branch {
 #[derive(Default)]
 struct Outputs {
     lanes: Mutex<Vec<Arc<Lane>>>,
-    preview: Mutex<Option<Frame>>,
+    views: Mutex<Vec<Arc<View>>>,
 }
 
 type Failed = Arc<dyn Fn(String) + Send + Sync>;
@@ -454,13 +462,14 @@ impl Capture {
         });
         let reader = reader.map_err(|e| e.to_string())?;
         self.outputs.lanes.lock().unwrap().push(lane.clone());
-        Ok(Branch { lane: Some(lane), reader: Some(reader) })
+        Ok(Branch { lane: Some(lane), view: None, reader: Some(reader) })
     }
 
     /// Petites images pour la fenêtre.
-    pub fn add_preview(&self, frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
-        *self.outputs.preview.lock().unwrap() = Some(Box::new(frame));
-        Ok(Branch { lane: None, reader: None })
+    pub fn add_preview(&self, size: (u32, u32), frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
+        let v = Arc::new(View { size, frame: Box::new(frame) });
+        self.outputs.views.lock().unwrap().push(v.clone());
+        Ok(Branch { lane: None, view: Some(v), reader: None })
     }
 
     /// Demande une image clé tout de suite, pour qu'un enregistrement démarre sans attendre.
@@ -472,7 +481,8 @@ impl Capture {
 
     pub fn remove(&self, mut b: Branch) {
         let Some(lane) = b.lane.take() else {
-            *self.outputs.preview.lock().unwrap() = None;
+            let view = b.view.take();
+            self.outputs.views.lock().unwrap().retain(|v| !view.as_ref().is_some_and(|b| Arc::ptr_eq(v, b)));
             return;
         };
         self.outputs.lanes.lock().unwrap().retain(|l| !Arc::ptr_eq(l, &lane));
@@ -517,7 +527,7 @@ unsafe fn run(target: Target, shape: Shape, outputs: &Outputs, stop: &AtomicBool
     let timer = Timer::new()?;
     g.session.StartCapture().ctx("Démarrage de la capture")?;
 
-    let (mut preview, mut no_preview): (Option<Preview>, bool) = (None, false);
+    let mut previews: Vec<Preview> = vec![];
     let mut held = None;
     let mut slot: Option<usize> = None;
     let mut start = (Instant::now(), now());
@@ -568,23 +578,25 @@ unsafe fn run(target: Target, shape: Shape, outputs: &Outputs, stop: &AtomicBool
                 l.send(conv.outs[cur].0.as_raw(), cur, pts)?;
             }
             tick = due + 1;
-            match &*outputs.preview.lock().unwrap() {
-                Some(frame) if !no_preview => {
-                    if preview.is_none() {
-                        preview = Some(Preview::new(&g, w, h)).transpose().unwrap_or_else(|e| {
+            let views = outputs.views.lock().unwrap().clone();
+            previews.retain(|p| views.iter().any(|v| Arc::ptr_eq(v, &p.view)));
+            for v in views {
+                if !previews.iter().any(|p| Arc::ptr_eq(&v, &p.view)) {
+                    match Preview::new(&g, w, h, v.clone()) {
+                        Ok(p) => previews.push(p),
+                        Err(e) => {
                             log!("pas d'aperçu : {e}");
-                            None
-                        });
-                    }
-                    // Un aperçu en panne ne doit pas arrêter l'enregistrement.
-                    let r = preview.as_mut().map(|p| p.step(&g, &conv.outs[cur].0, frame));
-                    no_preview = !matches!(r, Some(Ok(())));
-                    if let Some(Err(e)) = r {
-                        log!("aperçu arrêté : {e}");
+                            outputs.views.lock().unwrap().retain(|x| !Arc::ptr_eq(x, &v));
+                        }
                     }
                 }
-                Some(_) => {}
-                None => preview = None,
+            }
+            // Un aperçu en panne ne doit pas arrêter l'enregistrement.
+            for p in previews.iter_mut().filter(|p| !p.broken) {
+                if let Err(e) = p.step(&g, &conv.outs[cur].0) {
+                    log!("aperçu arrêté : {e}");
+                    p.broken = true;
+                }
             }
         }
         timer.until(start.0 + Duration::from_secs_f64(tick as f64 / fps as f64));

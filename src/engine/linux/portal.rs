@@ -1,10 +1,11 @@
 //! Partage d'écran et raccourci clavier : ce que le bureau accorde par son « portail ».
 
-use crate::engine::api::SourceKind;
+use crate::engine::api::{Action, SourceKind};
 use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
-use futures_util::StreamExt;
+use futures_util::stream::{select, StreamExt};
+use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 
 /// Un seul moteur asynchrone pour tout le programme : la connexion D-Bus est partagée et en dépend.
@@ -63,25 +64,46 @@ impl Drop for Portal {
     }
 }
 
-/// Demande au bureau un raccourci « Sauvegarder le clip ». `ready` reçoit la touche attribuée,
-/// ou rien si le bureau ne sait pas faire.
-pub fn clip_shortcut(ready: impl FnOnce(Option<String>) + Send + 'static, pressed: impl Fn() + Send + Sync + 'static) {
+/// Raccourcis accordés par le bureau. Ils se règlent chez lui : changer les touches ici n'a pas d'effet.
+pub struct Shortcuts;
+
+impl Shortcuts {
+    pub fn set(&self, _: Keys) {}
+}
+
+pub type Keys = BTreeMap<Action, String>;
+
+/// Propose les actions au bureau. `ready` reçoit les touches attribuées, rien si le bureau ne sait pas
+/// faire ; `event` reçoit l'action, et si la touche est enfoncée ou relâchée.
+pub fn shortcuts(keys: Keys, ready: impl Fn(Keys) + Send + Sync + 'static, event: impl Fn(Action, bool) + Send + Sync + 'static) -> Shortcuts {
+    let id = |a: Action| format!("{a:?}").to_lowercase();
+    let find = move |name: &str| Action::ALL.into_iter().find(|a| id(*a) == name);
     runtime().spawn(async move {
         let bind = async {
             let g = GlobalShortcuts::new().await?;
             let session = g.create_session(Default::default()).await?;
-            let events = g.receive_activated().await?;
-            let s = NewShortcut::new("clip", "Sauvegarder le clip").preferred_trigger("ALT+F10");
-            let r = g.bind_shortcuts(&session, &[s], None, BindShortcutsOptions::default()).await?.response()?;
-            let key = r.shortcuts().first().map(|s| s.trigger_description().to_string());
-            Ok::<_, ashpd::Error>((session, events, key.filter(|k| !k.is_empty())))
+            let down = g.receive_activated().await?.map(|e| (e.shortcut_id().to_string(), true));
+            let up = g.receive_deactivated().await?.map(|e| (e.shortcut_id().to_string(), false));
+            let wanted: Vec<NewShortcut> = Action::ALL
+                .into_iter()
+                .map(|a| NewShortcut::new(id(a), a.name()).preferred_trigger(keys.get(&a).map(|k| k.to_uppercase()).as_deref()))
+                .collect();
+            let r = g.bind_shortcuts(&session, &wanted, None, BindShortcutsOptions::default()).await?.response()?;
+            let given = r.shortcuts().iter().map(|s| (find(s.id()), s.trigger_description().to_string()));
+            let given: Keys = given.filter_map(|(a, k)| Some((a?, k))).filter(|(_, k)| !k.is_empty()).collect();
+            Ok::<_, ashpd::Error>((session, select(down.boxed(), up.boxed()), given))
         };
         match bind.await {
-            Ok((_session, events, key)) => {
-                ready(key);
-                events.for_each(|_| std::future::ready(pressed())).await;
+            Ok((_session, events, given)) => {
+                ready(given);
+                let each = |(name, pressed): (String, bool)| std::future::ready(find(&name).into_iter().for_each(|a| event(a, pressed)));
+                events.for_each(each).await;
             }
-            Err(_) => ready(None),
+            Err(e) => {
+                crate::log_line(&format!("raccourcis indisponibles : {e}"));
+                ready(Keys::new());
+            }
         }
     });
+    Shortcuts
 }

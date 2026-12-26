@@ -143,11 +143,11 @@ fn audio_video_sync() {
     packets.sort_by_key(|p| match p { Packet::Video(v) => v.pts, Packet::Audio(b) => b.pts + 150_000_000 });
     let f = Format { codec: Codec::H264, width: 1920, height: 1080, fps: 60, audio: tracks.describe() };
     assert_eq!(f.audio.len(), 4);
-    write_clip(format!("{dir}/son.mp4").as_ref(), &f, &packets).unwrap();
+    write_clip(format!("{dir}/son.mp4").as_ref(), &f, &packets, &[]).unwrap();
     let mut r = ReplayBuffer::new(1);
     packets.iter().for_each(|p| r.push(p));
     assert!((1.0..3.1).contains(&r.seconds()) || r.seconds() == 1.0, "{}", r.seconds());
-    write_clip(format!("{dir}/clip.mp4").as_ref(), &f, &r.snapshot()).unwrap();
+    write_clip(format!("{dir}/clip.mp4").as_ref(), &f, &r.snapshot(), &[]).unwrap();
 }
 
 /// Envoie chaque format à un vrai serveur RTMP (ffmpeg) et vérifie que toutes les images arrivent.
@@ -240,8 +240,10 @@ fn windows_pc() {
     }
     assert_eq!(got.load(Ordering::SeqCst), 3);
     let (tx, rx) = std::sync::mpsc::channel();
-    clip_shortcut(move |k| tx.send(k).unwrap(), || {});
-    println!("raccourci : {:?}", rx.recv_timeout(Duration::from_secs(2)));
+    let keys = shortcuts(Settings::default().keys, move |k| drop(tx.send(k)), |_, _| {});
+    println!("raccourcis : {:?}", rx.recv_timeout(Duration::from_secs(2)));
+    keys.set([(Action::Mark, "Ctrl+Shift+M".into()), (Action::Clip, "Alt+Nimporte".into())].into());
+    println!("raccourcis : {:?}", rx.recv_timeout(Duration::from_secs(2)));
     let _ = pad.kill();
 }
 
@@ -287,4 +289,13 @@ fn denoise() {
     let lag = (-1500..1500).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap();
     println!("souffle : -{less:.0} dB, voix gardée : {:.0} %, décalage : {lag} échantillons", kept * 100.0);
     assert!(less > 15.0 && kept > 0.5 && lag.abs() < 100);
+}
+
+#[cfg(windows)]
+#[test]
+fn key_names() {
+    use crate::engine::platform::parse_key;
+    assert_eq!(parse_key("Alt+F10").map(|k| (k.0 .0, k.1)), Some((1, 0x79)));
+    assert_eq!(parse_key("ctrl + maj + m").map(|k| (k.0 .0, k.1)), Some((6, b'M' as u16)));
+    assert!(parse_key("Alt+Nimporte").is_none() && parse_key("Ctrl").is_none());
 }

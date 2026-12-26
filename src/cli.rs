@@ -83,6 +83,11 @@ fn engine_script(words: impl Iterator<Item = String>) {
             "apercu" => Command::SetPreview(true),
             "sans-apercu" => Command::SetPreview(false),
             "sons" => Command::ListSound,
+            "pause" => Command::Pause(true),
+            "reprendre" => Command::Pause(false),
+            "repere" => Command::Mark,
+            "photo" => Command::Screenshot,
+            "muet" => Command::MuteMic(true),
             "test" => Command::Check,
             "stream" => Command::StartStream,
             "fin-stream" => Command::StopStream,
@@ -99,7 +104,7 @@ fn engine_script(words: impl Iterator<Item = String>) {
                     std::thread::sleep(Duration::from_secs_f64(s));
                     let s = e.state();
                     println!("aperçu {:?}, micros {:?}, programmes {:?}", e.preview(), s.mics, s.sound_apps);
-                    println!("{:?}\n  {:?}\n  {:?}\n  {:?}\n  niveaux {:.2?}, alerte {:?}", s.source, s.recording, s.replay, s.stream, s.levels, s.alert);
+                    println!("{:?}\n  {:?}\n  {:?}\n  {:?}\n  niveaux {:.2?}, {:?}, alerte {:?}", s.source, s.recording, s.replay, s.stream, s.levels, s.stats, s.alert);
                     continue;
                 }
                 match w.split_once('=') {
@@ -124,5 +129,5 @@ fn engine_script(words: impl Iterator<Item = String>) {
     }
     e.quit();
     let s = e.state();
-    println!("fin : enregistrement {:?}, clip {:?}, raccourci {:?}, alerte {:?}", s.last_recording, s.last_clip, s.clip_shortcut, s.alert);
+    println!("fin : enregistrement {:?}, clip {:?}, raccourci {:?}, alerte {:?}", s.last_recording, s.last_clip, s.keys, s.alert);
 }

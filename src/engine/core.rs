@@ -3,12 +3,12 @@
 //! Une seule capture tourne, tant qu'une sortie en a besoin (enregistrement, clips ou stream).
 
 use super::api::*;
-use super::audio::{Block, Listen, Mixer, Sink, Tracks};
+use super::audio::{Block, Listen, Mixer, Sink, Tracks, MIC_TAIL};
 use super::live::Live;
 use super::check;
 use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
 use super::platform::{self, desktop, remote, sound};
-use super::video::{EncoderSpec, Rate, Shape};
+use super::video::{preview_size, write_png, EncoderSpec, Rate, Shape};
 use super::Engine;
 use crate::bits::Codec;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,9 @@ pub enum Msg {
     CaptureLost(u64, String),
     SoundLost(String),
     ClipSaved(Res<PathBuf>),
-    Shortcut(Option<String>),
+    ImageSaved(Res<PathBuf>),
+    Keys(platform::Keys),
+    Pressed(Action, bool),
     /// Ordre venu d'un autre lancement de Sillage.
     Remote(String),
     Checked(SavedSource, Res<()>),
@@ -48,17 +50,68 @@ pub struct SavedSource {
     pub name: Option<String>,
 }
 
+/// Durée d'un bloc de son, en nanosecondes.
+const BLOCK_NS: i64 = 1024 * 1_000_000_000 / 48_000;
+
 /// Distribue les paquets encodés. Appelé par les fils de capture, jamais par l'interface.
 #[derive(Default)]
 struct Hub {
     file: Option<FileOutput>,
     /// Arrêt demandé à cet instant : l'image s'arrête là, le son en retard finit d'arriver.
     end: Option<i64>,
+    cut: Cut,
     replay: Option<ReplayBuffer>,
+    /// Dates des repères encore couverts par les clips.
+    marks: Vec<i64>,
     live: Option<Arc<Live>>,
     last: Option<i64>,
+    images: u64,
     lost: u64,
     seen: Option<Instant>,
+}
+
+/// Position dans le fichier en cours, en tenant compte des pauses.
+#[derive(Default)]
+struct Cut {
+    first: Option<i64>,
+    /// Date de la dernière image écrite.
+    last: i64,
+    /// Durée totale des pauses finies.
+    skipped: i64,
+    paused: bool,
+    /// En pause, ou reprise demandée mais pas encore d'image clé.
+    waiting: bool,
+    /// Blocs de son retirés de chaque piste.
+    dropped: [i64; 4],
+}
+
+impl Cut {
+    /// Rend l'image à écrire, datée comme si la pause n'avait pas existé.
+    fn video(&mut self, p: &Picture, step: i64) -> Option<Picture> {
+        if self.waiting {
+            if self.paused || !p.sample.key {
+                return None;
+            }
+            self.skipped += p.pts - self.last - step;
+            self.waiting = false;
+        }
+        if self.first.is_none() && p.sample.key {
+            self.first = Some(p.pts);
+        }
+        self.last = p.pts;
+        Some(Picture { pts: p.pts - self.skipped, sample: p.sample.clone() })
+    }
+
+    /// Le son est continu : on en retire autant que d'image, au bloc près, pour rester calé.
+    fn audio(&mut self, b: &Block) -> bool {
+        let drop = if self.waiting && b.pts > self.last { true } else { self.dropped[b.track] < (self.skipped + BLOCK_NS / 2) / BLOCK_NS };
+        self.dropped[b.track] += drop as i64;
+        !drop
+    }
+
+    fn seconds(&self) -> f32 {
+        self.first.map_or(0.0, |f| (self.last - f - self.skipped).max(0) as f32 / 1e9)
+    }
 }
 
 impl Hub {
@@ -72,16 +125,14 @@ impl Hub {
         }
         self.last = Some(p.pts);
         self.seen = Some(Instant::now());
-        self.send(&Packet::Video(p));
-    }
-
-    fn send(&mut self, p: &Packet) {
-        let late = matches!((p, self.end), (Packet::Video(v), Some(end)) if v.pts > end);
-        if let Some(f) = self.file.as_ref().filter(|_| !late) {
-            f.send(p);
+        self.images += 1;
+        if let Some(f) = self.file.as_ref().filter(|_| self.end.is_none_or(|end| p.pts <= end)) {
+            if let Some(p) = self.cut.video(&p, step) {
+                f.send(&Packet::Video(p));
+            }
         }
         if let Some(r) = &mut self.replay {
-            r.push(p);
+            r.push(&Packet::Video(p));
         }
     }
 
@@ -89,7 +140,13 @@ impl Hub {
         if let (0, Some(l)) = (b.track, &self.live) {
             l.audio(&b);
         }
-        self.send(&Packet::Audio(b));
+        let p = Packet::Audio(b.clone());
+        if let Some(f) = self.file.as_ref().filter(|_| self.cut.audio(&b)) {
+            f.send(&p);
+        }
+        if let Some(r) = &mut self.replay {
+            r.push(&p);
+        }
     }
 }
 
@@ -126,6 +183,11 @@ struct Core {
     /// L'interface veut l'aperçu.
     watch: bool,
     preview: Arc<Mutex<Option<Arc<Thumbnail>>>>,
+    keys: platform::Shortcuts,
+    /// La touche « parler » est enfoncée.
+    talking: bool,
+    /// Dernière mesure : quand, processeur, circuit vidéo, images.
+    usage: Option<(Instant, f64, Option<f64>, u64)>,
 }
 
 pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
@@ -135,12 +197,13 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let state = Arc::new(Mutex::new(State { settings, source: shown, ..Default::default() }));
     let (tx, rx) = mpsc::channel();
     let (a, b) = (tx.clone(), tx.clone());
-    platform::clip_shortcut(
-        move |key| {
-            let _ = a.send(Msg::Shortcut(key));
+    let keys = platform::shortcuts(
+        state.lock().unwrap().settings.keys.clone(),
+        move |keys| {
+            let _ = a.send(Msg::Keys(keys));
         },
-        move || {
-            let _ = b.send(Msg::User(Command::SaveClip(None)));
+        move |action, down| {
+            let _ = b.send(Msg::Pressed(action, down));
         },
     );
     let a = tx.clone();
@@ -150,7 +213,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let preview: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
     let engine = Engine { tx: tx.clone(), state: state.clone(), preview: preview.clone(), thread: Default::default() };
     let thread = std::thread::Builder::new().name("moteur".into()).spawn(move || {
-        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source, watch: false, preview };
+        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source, watch: false, preview, keys, talking: false, usage: None };
         let mut next = Instant::now();
         loop {
             let wait = if c.session.is_some() { Duration::from_millis(100) } else { Duration::from_secs(5) };
@@ -256,17 +319,25 @@ impl Core {
                 desktop::beep(1200, 1);
                 self.edit(|s| s.last_clip = Some(p));
             }),
-            Msg::Shortcut(k) => {
-                self.edit(|s| s.clip_shortcut = k);
+            Msg::ImageSaved(r) => r.map(|p| {
+                desktop::beep(1200, 1);
+                self.edit(|s| s.last_screenshot = Some(p));
+            }),
+            Msg::Keys(k) => {
+                self.edit(|s| s.keys = k);
                 Ok(())
             }
+            Msg::Pressed(a, down) => self.pressed(a, down),
             Msg::Remote(w) => {
-                let on = |h: &Hub| (h.file.is_some(), h.live.is_some(), h.replay.is_some());
-                let (file, live, replay) = on(&self.hub.lock().unwrap());
+                let replay = self.hub.lock().unwrap().replay.is_some();
                 match w.as_str() {
-                    "clip" => self.command(Command::SaveClip(None)),
-                    "enregistrer" => self.command(if file { Command::StopRecording } else { Command::StartRecording }),
-                    "stream" => self.command(if live { Command::StopStream } else { Command::StartStream }),
+                    "clip" => self.pressed(Action::Clip, true),
+                    "enregistrer" => self.pressed(Action::Record, true),
+                    "pause" => self.pressed(Action::Pause, true),
+                    "repere" => self.pressed(Action::Mark, true),
+                    "photo" => self.pressed(Action::Screenshot, true),
+                    "stream" => self.pressed(Action::Stream, true),
+                    "micro" => self.pressed(Action::MuteMic, true),
                     "clips" => self.command(Command::SetReplay(!replay)),
                     _ => {
                         self.edit(|s| s.show_requests += 1);
@@ -327,6 +398,10 @@ impl Core {
                 n.stream_kbps = n.stream_kbps.clamp(500, 50_000);
                 let old = self.settings();
                 self.edit(|s| s.settings = n.clone());
+                if old.keys != n.keys {
+                    self.keys.set(n.keys.clone());
+                }
+                self.open_mic();
                 let tx = self.tx.clone();
                 if let Some(s) = &mut self.session {
                     {
@@ -378,6 +453,39 @@ impl Core {
             }
             Command::StartRecording => self.start_recording().inspect_err(|_| self.release()),
             Command::StopRecording => self.stop_recording(),
+            Command::Pause(on) => {
+                let mut h = self.hub.lock().unwrap();
+                if h.file.is_some() && h.cut.first.is_some() && h.cut.paused != on {
+                    h.cut.paused = on;
+                    h.cut.waiting = true;
+                    drop(h);
+                    self.edit(|s| s.recording.iter_mut().for_each(|r| r.paused = on));
+                    // La reprise commence par une image clé : sans elle, l'image serait cassée.
+                    self.key();
+                }
+                Ok(())
+            }
+            Command::Mark => {
+                let mut h = self.hub.lock().unwrap();
+                if h.file.is_none() && h.replay.is_none() {
+                    return Err("un repère se pose pendant un enregistrement ou avec les clips activés".into());
+                }
+                if h.replay.is_some() {
+                    h.marks.push(sound::now());
+                }
+                if let Some(f) = &h.file {
+                    f.marks.lock().unwrap().push(h.cut.seconds());
+                }
+                drop(h);
+                desktop::beep(1600, 1);
+                Ok(())
+            }
+            Command::Screenshot => self.screenshot().inspect_err(|_| self.release()),
+            Command::MuteMic(on) => {
+                self.edit(|s| s.mic_muted = on);
+                self.open_mic();
+                Ok(())
+            }
             Command::SetReplay(true) => {
                 if self.hub.lock().unwrap().replay.is_some() {
                     return Ok(());
@@ -385,12 +493,16 @@ impl Core {
                 self.local().inspect_err(|_| self.release())?;
                 let seconds = self.settings().clip_seconds;
                 self.hub.lock().unwrap().replay = Some(ReplayBuffer::new(seconds));
-                self.edit(|s| s.replay = Some(Replay { seconds: 0.0, bytes: 0 }));
+                self.edit(|s| s.replay = Some(Replay::default()));
                 self.key();
                 Ok(())
             }
             Command::SetReplay(false) => {
-                self.hub.lock().unwrap().replay = None;
+                {
+                    let mut h = self.hub.lock().unwrap();
+                    h.replay = None;
+                    h.marks.clear();
+                }
                 self.edit(|s| s.replay = None);
                 self.release();
                 Ok(())
@@ -412,6 +524,69 @@ impl Core {
             }
             Command::Quit => Ok(()),
         }
+    }
+
+    fn pressed(&mut self, a: Action, down: bool) -> Res<()> {
+        if a == Action::Talk {
+            self.talking = down;
+            self.open_mic();
+            return Ok(());
+        }
+        if !down {
+            return Ok(());
+        }
+        let (file, live, paused) = {
+            let h = self.hub.lock().unwrap();
+            (h.file.is_some(), h.live.is_some(), h.cut.paused)
+        };
+        let muted = self.edit(|s| s.mic_muted);
+        self.command(match a {
+            Action::Clip => Command::SaveClip(None),
+            Action::Record if file => Command::StopRecording,
+            Action::Record => Command::StartRecording,
+            Action::Pause => Command::Pause(!paused),
+            Action::Mark => Command::Mark,
+            Action::Screenshot => Command::Screenshot,
+            Action::Stream if live => Command::StopStream,
+            Action::Stream => Command::StartStream,
+            Action::MuteMic => Command::MuteMic(!muted),
+            Action::Talk => return Ok(()),
+        })
+    }
+
+    /// Ouvre ou ferme le micro selon la touche « parler » et la coupure.
+    fn open_mic(&self) {
+        let (muted, talk) = self.edit(|s| (s.mic_muted, s.settings.push_to_talk));
+        let Some(s) = &self.session else { return };
+        let mut m = s.mixer.lock().unwrap();
+        let was = m.mic_until;
+        m.mic_until = match (muted, !talk || self.talking) {
+            (true, _) => 0,
+            (_, true) => i64::MAX,
+            _ if was == i64::MAX => sound::now() + MIC_TAIL,
+            _ => was,
+        };
+    }
+
+    fn screenshot(&mut self) -> Res<()> {
+        let path = self.file("Capture", "png")?;
+        let tx = self.tx.clone();
+        let s = self.session()?;
+        let (send, one) = mpsc::sync_channel(1);
+        let size = (s.capture.info.width, s.capture.info.height);
+        let b = s.capture.add_preview(size, move |t| {
+            let _ = send.try_send(t);
+        })?;
+        let image = one.recv_timeout(Duration::from_secs(2));
+        s.capture.remove(b);
+        self.release();
+        let image = image.map_err(|_| "aucune image reçue pour la capture d'écran")?;
+        // La compression prend un moment : le moteur n'attend pas.
+        std::thread::spawn(move || {
+            let r = write_png(&path, &image).map(|_| path);
+            let _ = tx.send(Msg::ImageSaved(r));
+        });
+        Ok(())
     }
 
     /// Un enregistrement, des clips ou un stream sont en cours.
@@ -443,7 +618,8 @@ impl Core {
         let (slot, tx) = (self.preview.clone(), self.tx.clone());
         let r = self.session().and_then(|s| {
             if s.preview.is_none() {
-                s.preview = Some(s.capture.add_preview(move |t| {
+                let size = preview_size(s.capture.info.width, s.capture.info.height);
+                s.preview = Some(s.capture.add_preview(size, move |t| {
                     *slot.lock().unwrap() = Some(Arc::new(t));
                     let _ = tx.send(Msg::Preview);
                 })?);
@@ -508,6 +684,7 @@ impl Core {
             let r = self.open();
             self.edit(|s| s.busy = false);
             self.session = Some(r?);
+            self.open_mic();
         }
         self.session.as_mut().ok_or_else(|| "capture indisponible".into())
     }
@@ -585,14 +762,14 @@ impl Core {
         }
     }
 
-    fn file(&self, prefix: &str) -> Res<PathBuf> {
+    fn file(&self, prefix: &str, ext: &str) -> Res<PathBuf> {
         let dir = self.settings().folder.unwrap_or_else(desktop::videos);
         std::fs::create_dir_all(&dir).map_err(|e| format!("impossible de créer {} : {e}", dir.display()))?;
         let name = format!("{prefix} {}", desktop::stamp());
-        let mut path = dir.join(format!("{name}.mp4"));
+        let mut path = dir.join(format!("{name}.{ext}"));
         let mut n = 2;
         while path.exists() {
-            path = dir.join(format!("{name} ({n}).mp4"));
+            path = dir.join(format!("{name} ({n}).{ext}"));
             n += 1;
         }
         Ok(path)
@@ -603,16 +780,15 @@ impl Core {
             return Ok(());
         }
         let format = self.local()?;
-        let path = self.file("Sillage")?;
+        let path = self.file("Sillage", "mp4")?;
         let out = FileOutput::start(path.clone(), &format)?;
         {
             let mut h = self.hub.lock().unwrap();
             h.file = Some(out);
-            h.end = None;
-            h.lost = 0;
+            (h.end, h.lost, h.cut) = (None, 0, Cut::default());
         }
         self.key();
-        self.edit(|s| s.recording = Some(Recording { since: Instant::now(), path, bytes: 0, lost: 0 }));
+        self.edit(|s| s.recording = Some(Recording { path, ..Default::default() }));
         Ok(())
     }
 
@@ -637,7 +813,7 @@ impl Core {
         let Some(s) = self.session.as_ref().filter(|_| ready) else {
             return Err("activez d'abord les clips".into());
         };
-        let (format, path, tx) = (s.format.clone(), self.file("Clip")?, self.tx.clone());
+        let (format, path, tx) = (s.format.clone(), self.file("Clip", "mp4")?, self.tx.clone());
         let (hub, end) = (self.hub.clone(), sound::now());
         std::thread::spawn(move || {
             std::thread::sleep(LATE_SOUND);
@@ -646,7 +822,8 @@ impl Core {
             if let Some(n) = seconds {
                 keep_last(&mut packets, end - n as i64 * 1_000_000_000);
             }
-            let r = write_clip(&path, &format, &packets).map(|_| path);
+            let marks = hub.lock().unwrap().marks.clone();
+            let r = write_clip(&path, &format, &packets, &marks).map(|_| path);
             let _ = tx.send(Msg::ClipSaved(r));
         });
         Ok(())
@@ -743,15 +920,20 @@ impl Core {
         let mut stuck = false;
         let mut full = false;
         {
-            let h = self.hub.lock().unwrap();
+            let mut h = self.hub.lock().unwrap();
+            let now = sound::now();
+            let keep = self.edit(|s| s.settings.clip_seconds) as i64 * 1_000_000_000;
+            h.marks.retain(|t| now - t < keep);
             let levels = self.session.as_ref().map(|s| s.mixer.lock().unwrap().levels);
             let mut s = self.state.lock().unwrap();
             if let (Some(r), Some(f)) = (&mut s.recording, &h.file) {
-                (r.bytes, r.lost) = (f.bytes(), h.lost);
+                (r.bytes, r.lost, r.seconds) = (f.bytes(), h.lost, h.cut.seconds());
+                r.marks.clone_from(&f.marks.lock().unwrap());
                 full = f.failed();
             }
             if let (Some(r), Some(b)) = (&mut s.replay, &h.replay) {
                 (r.seconds, r.bytes) = (b.seconds(), b.bytes());
+                r.marks = h.marks.iter().map(|t| (now - t) as f32 / 1e9).collect();
             }
             if let (Some(st), Some(l)) = (&mut s.stream, &h.live) {
                 l.status(st);
@@ -763,6 +945,7 @@ impl Core {
                 stuck = h.seen.is_some_and(|t| t.elapsed() > Duration::from_secs(4));
             }
         }
+        self.measure();
         let dir = self.settings().folder.unwrap_or_else(|| videos_once().clone());
         let free = desktop::free_disk(&dir);
         self.edit(|s| s.free_disk = free);
@@ -778,6 +961,30 @@ impl Core {
             self.release();
             self.alert(Level::Error, format!("Le stream s'est arrêté : {e}."));
             desktop::beep(300, 3);
+        }
+    }
+
+    /// Ce que Sillage coûte, sur la dernière seconde.
+    fn measure(&mut self) {
+        if self.session.is_none() {
+            self.usage = None;
+            self.edit(|s| s.stats = None);
+            return;
+        }
+        if self.usage.is_some_and(|u| u.0.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        let new = (Instant::now(), platform::cpu_seconds(), platform::encoder_seconds(), self.hub.lock().unwrap().images);
+        if let Some(old) = self.usage.replace(new) {
+            let span = (new.0 - old.0).as_secs_f64();
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+            let share = |a: f64, b: f64| ((b - a) / span * 100.0).max(0.0) as f32;
+            let stats = Stats {
+                cpu: share(old.1, new.1) / cores as f32,
+                encoder: old.2.zip(new.2).map(|(a, b)| share(a, b)),
+                fps: ((new.3 - old.3) as f64 / span) as f32,
+            };
+            self.edit(|s| s.stats = Some(stats));
         }
     }
 

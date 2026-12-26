@@ -5,6 +5,7 @@
 
 use crate::bits::Codec;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -23,6 +24,14 @@ pub enum Command {
     SetSettings(Settings),
     StartRecording,
     StopRecording,
+    /// Met l'enregistrement en pause ou le reprend, dans le même fichier. Clips et stream continuent.
+    Pause(bool),
+    /// Pose un repère : un chapitre dans l'enregistrement et dans les clips sauvés ensuite.
+    Mark,
+    /// Image PNG de la source, en pleine taille, dans le dossier des vidéos.
+    Screenshot,
+    /// Coupe le micro partout, sans toucher aux réglages. Oublié à la fermeture.
+    MuteMic(bool),
     /// Garde en mémoire les dernières secondes, sans rien écrire sur le disque.
     SetReplay(bool),
     /// Écrit dans un fichier les dernières secondes gardées en mémoire. `None` : tout.
@@ -37,6 +46,40 @@ pub enum Command {
     Check,
     /// Termine proprement les fichiers en cours. Voir `Engine::quit`.
     Quit,
+}
+
+/// Ce qu'une touche peut déclencher depuis un jeu.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+pub enum Action {
+    Clip,
+    /// Lance ou arrête l'enregistrement.
+    Record,
+    Pause,
+    Mark,
+    Screenshot,
+    Stream,
+    MuteMic,
+    /// À maintenir pour parler, avec `Settings::push_to_talk`.
+    Talk,
+}
+
+impl Action {
+    pub const ALL: [Action; 8] = [
+        Action::Clip, Action::Record, Action::Pause, Action::Mark, Action::Screenshot, Action::Stream, Action::MuteMic, Action::Talk,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Clip => "Sauvegarder le clip",
+            Action::Record => "Lancer ou arrêter l'enregistrement",
+            Action::Pause => "Mettre en pause ou reprendre",
+            Action::Mark => "Poser un repère",
+            Action::Screenshot => "Prendre une capture d'écran",
+            Action::Stream => "Lancer ou arrêter le stream",
+            Action::MuteMic => "Couper ou rouvrir le micro",
+            Action::Talk => "Maintenir pour parler",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -102,6 +145,11 @@ pub struct Settings {
     pub mic_denoise: bool,
     /// Programme mis sur la piste voix, parmi `State::sound_apps`. `None` : reconnu tout seul (Discord, TeamSpeak, Mumble...).
     pub voice_app: Option<String>,
+    /// Le micro n'est ouvert que tant que la touche `Action::Talk` est maintenue.
+    pub push_to_talk: bool,
+    /// Windows : touches, par exemple « Alt+F10 ». Sous Linux, elles se règlent dans le bureau, qui ne
+    /// lit celles-ci que la première fois.
+    pub keys: BTreeMap<Action, String>,
     /// Écrit aussi chaque piste à part, pour le montage. La première piste est toujours le mélange.
     pub separate_tracks: bool,
     /// De 15 à 300.
@@ -127,6 +175,8 @@ impl Default for Settings {
             mic: None,
             mic_denoise: false,
             voice_app: None,
+            push_to_talk: false,
+            keys: [(Action::Clip, "Alt+F10".into()), (Action::Record, "Alt+F9".into())].into(),
             separate_tracks: true,
             clip_seconds: 30,
             folder: None,
@@ -160,14 +210,36 @@ pub struct State {
     pub mics: Vec<Device>,
     /// Programmes qui jouent du son en ce moment, en minuscules.
     pub sound_apps: Vec<String>,
-    /// Raccourci de clip attribué par le bureau, par exemple « Alt+F10 ».
-    pub clip_shortcut: Option<String>,
+    pub mic_muted: bool,
+    /// Touches qui marchent vraiment en ce moment. Voir `State::key`.
+    pub keys: BTreeMap<Action, String>,
+    pub last_screenshot: Option<PathBuf>,
+    /// Mis à jour chaque seconde. `None` quand rien ne tourne.
+    pub stats: Option<Stats>,
     /// Octets libres sur le disque des vidéos.
     pub free_disk: Option<u64>,
     pub alert: Option<Alert>,
     pub check: Option<Check>,
     /// Augmente quand l'utilisateur relance l'app alors qu'elle tourne déjà : il faut montrer la fenêtre.
     pub show_requests: u32,
+}
+
+impl State {
+    /// Touche d'une action, ou `None` si elle n'en a pas ou si un autre logiciel l'a prise.
+    pub fn key(&self, a: Action) -> Option<&str> {
+        self.keys.get(&a).map(String::as_str)
+    }
+}
+
+/// Ce que Sillage coûte au PC.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stats {
+    /// En pourcentage de tout le processeur.
+    pub cpu: f32,
+    /// Occupation du circuit vidéo de la carte par Sillage, en pourcentage. Linux seulement.
+    pub encoder: Option<f32>,
+    /// Images encodées par seconde pour l'enregistrement et les clips. 0 sans eux.
+    pub fps: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -218,20 +290,26 @@ impl std::fmt::Debug for Thumbnail {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Recording {
-    pub since: Instant,
+    /// Durée de la vidéo, pauses non comprises.
+    pub seconds: f32,
+    pub paused: bool,
+    /// Position des repères, en secondes.
+    pub marks: Vec<f32>,
     pub path: PathBuf,
     pub bytes: u64,
     /// Images que l'encodeur n'a pas pu traiter à temps.
     pub lost: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Replay {
     /// Secondes déjà gardées, jusqu'à `Settings::clip_seconds`.
     pub seconds: f32,
     pub bytes: u64,
+    /// Repères encore en mémoire, en secondes avant maintenant.
+    pub marks: Vec<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

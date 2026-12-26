@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let (tx, rx) = mpsc::channel::<Msg>();
-    let state = Arc::new(Mutex::new(State { clip_shortcut: Some("Alt+F10".into()), free_disk: Some(412_000_000_000), ..Default::default() }));
+    let state = Arc::new(Mutex::new(State { keys: Settings::default().keys, free_disk: Some(412_000_000_000), ..Default::default() }));
     let shared = state.clone();
     let preview: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
     let (images, mut n) = (preview.clone(), 0);
@@ -24,9 +24,14 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
         let live = s.recording.is_some() || s.replay.is_some() || s.stream.is_some();
         let max = s.settings.clip_seconds as f32;
         if let Some(r) = &mut s.recording {
-            r.bytes += 145_800;
+            if !r.paused {
+                r.bytes += 145_800;
+                r.seconds += 0.033;
+            }
         }
         if let Some(r) = &mut s.replay {
+            r.marks.iter_mut().for_each(|m| *m += 0.033);
+            r.marks.retain(|m| *m < max);
             r.seconds = (r.seconds + 0.033).min(max);
             r.bytes = (r.seconds * 4_375_000.0) as u64;
         }
@@ -38,9 +43,11 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         for i in 0..3 {
             let wave = (0.5 + 0.35 * (t * (2.0 + i as f64)).sin()) as f32;
+            let live = live && !(i == 1 && s.mic_muted);
             s.levels[i] = if live && s.settings.audio[i].enabled { wave * s.settings.audio[i].volume.min(1.0) } else { 0.0 };
         }
         let watch = s.preview;
+        s.stats = (live || s.preview).then_some(Stats { cpu: 0.6, encoder: Some(9.0), fps: s.settings.fps as f32 });
         drop(s);
         n += 1;
         *images.lock().unwrap() = watch.then(|| Arc::new(picture(n)));
@@ -60,10 +67,10 @@ fn apply(s: &mut State, c: Command) {
         Command::SetPreview(on) => s.preview = on && s.source.is_some(),
         Command::SetSettings(n) => s.settings = n,
         Command::StartRecording => {
-            s.recording = Some(Recording { since: Instant::now(), path: folder.join("Jeu 2026-12-25 21-46.mp4"), bytes: 0, lost: 0 });
+            s.recording = Some(Recording { path: folder.join("Sillage 2026-12-25 21-46-03.mp4"), ..Default::default() });
         }
         Command::StopRecording => s.last_recording = s.recording.take().map(|r| r.path),
-        Command::SetReplay(on) => s.replay = on.then_some(Replay { seconds: 0.0, bytes: 0 }),
+        Command::SetReplay(on) => s.replay = on.then_some(Replay::default()),
         Command::SaveClip(_) if s.replay.is_some() => s.last_clip = Some(folder.join("Clip 2026-12-25 21-47.mp4")),
         Command::SaveClip(_) => {
             s.alert = Some(Alert { level: Level::Warning, text: "Activez d'abord les clips.".into() });
@@ -82,6 +89,21 @@ fn apply(s: &mut State, c: Command) {
             s.mics = vec![mic("usb", "Micro USB"), mic("casque", "Micro du casque")];
             s.sound_apps = vec!["discord".into(), "firefox".into(), "xonotic".into()];
         }
+        Command::Pause(on) => {
+            if let Some(r) = &mut s.recording {
+                r.paused = on;
+            }
+        }
+        Command::Mark => {
+            if let Some(r) = &mut s.recording {
+                r.marks.push(r.seconds);
+            }
+            if let Some(r) = &mut s.replay {
+                r.marks.push(0.0);
+            }
+        }
+        Command::Screenshot => s.last_screenshot = Some(folder.join("Capture 2026-12-25 21-46-30.png")),
+        Command::MuteMic(on) => s.mic_muted = on,
         Command::DismissAlert => s.alert = None,
         Command::Check => s.check = Some(Check { running: false, lines: vec!["6 essais réussis sur 6".into()] }),
         Command::Choose(_) => s.choices = None,

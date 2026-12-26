@@ -5,6 +5,7 @@ pub mod amf;
 #[allow(warnings)]
 mod amf_sys;
 pub mod desktop;
+mod keys;
 pub mod remote;
 pub mod sound;
 mod target;
@@ -16,14 +17,13 @@ use super::video::Shape;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::Once;
+pub use keys::{parse as parse_key, shortcuts, Keys, Shortcuts};
 use target::Target;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Console::SetConsoleOutputCP;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, CREATE_NO_WINDOW};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_F10};
-use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
 type Res<T> = Result<T, String>;
 
@@ -110,18 +110,6 @@ pub fn parse_reg(text: &str) -> Option<String> {
     text.lines().find_map(|l| l.split_once("REG_SZ")).map(|(_, v)| v.trim().to_string())
 }
 
-/// Alt+F10, valable partout. `ready` reçoit la touche, ou rien si un autre logiciel l'a déjà prise.
-pub fn clip_shortcut(ready: impl FnOnce(Option<String>) + Send + 'static, pressed: impl Fn() + Send + Sync + 'static) {
-    std::thread::spawn(move || unsafe {
-        if RegisterHotKey(None, 1, MOD_ALT | MOD_NOREPEAT, VK_F10.0 as u32).is_err() {
-            return ready(None);
-        }
-        ready(Some("Alt+F10".into()));
-        let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
-            if m.message == WM_HOTKEY {
-                pressed();
-            }
-        }
-    });
+pub fn encoder_seconds() -> Option<f64> {
+    None
 }

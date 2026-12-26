@@ -7,7 +7,7 @@ use super::portal::Portal;
 use crate::bits::{to_sample, Codec};
 use crate::engine::output::Picture;
 use crate::engine::api::Thumbnail;
-use crate::engine::video::{output_size, preview_size, shrink, EncoderSpec, Info, Rate, Shape, PREVIEW_FPS};
+use crate::engine::video::{output_size, shrink, EncoderSpec, Info, Rate, Shape, PREVIEW_FPS};
 use gst::prelude::*;
 use gst_video::prelude::*;
 use gstreamer as gst;
@@ -264,8 +264,7 @@ impl Capture {
     }
 
     /// Petites images pour la fenêtre. La carte les réduit avant de les donner au processeur.
-    pub fn add_preview(&self, frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
-        let (w, h) = preview_size(self.info.width, self.info.height);
+    pub fn add_preview(&self, (w, h): (u32, u32), frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
         let queue = make("queue")?;
         queue.set_property("max-size-buffers", 1u32);
         queue.set_property_from_str("leaky", "downstream");

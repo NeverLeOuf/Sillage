@@ -16,6 +16,8 @@ pub const RATE: i64 = 48_000;
 pub const BLOCK: usize = 1024;
 /// Temps laissé aux sources pour livrer leurs échantillons.
 const LATENCY: i64 = RATE * 120 / 1000;
+/// Après la touche « parler » relâchée : le son en attente, puis la fin du dernier mot.
+pub const MIC_TAIL: i64 = 270_000_000;
 /// Écart au-delà duquel une source est recalée au lieu d'être supposée continue.
 const SLIP: i64 = RATE * 30 / 1000;
 
@@ -120,12 +122,14 @@ pub struct Mixer {
     pub tracks: [AudioTrack; 3],
     pub levels: [f32; 3],
     denoiser: Option<Denoiser>,
+    /// Le micro s'entend jusqu'à cette date : toujours, jamais, ou un peu après la touche relâchée.
+    pub mic_until: i64,
 }
 
 impl Mixer {
     /// `now` : horloge monotone, en nanosecondes.
     pub fn new(now: i64, tracks: [AudioTrack; 3]) -> Mixer {
-        Mixer { origin: now, next: 0, rings: Default::default(), tracks, levels: [0.0; 3], denoiser: None }
+        Mixer { origin: now, next: 0, rings: Default::default(), tracks, levels: [0.0; 3], denoiser: None, mic_until: i64::MAX }
     }
 
     pub fn denoise(&mut self, on: bool) {
@@ -161,7 +165,8 @@ impl Mixer {
                 }
                 None => self.rings[i].read(self.next, &mut out[i + 1]),
             }
-            let gain = if t.enabled { t.volume } else { 0.0 };
+            let open = i != Track::Mic as usize || now < self.mic_until;
+            let gain = if t.enabled && open { t.volume } else { 0.0 };
             let mut peak = 0f32;
             for k in 0..BLOCK {
                 for c in 0..2 {
