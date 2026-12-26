@@ -252,13 +252,13 @@ impl App {
             let waiting = self.settings.key == Some(a);
             let taken = wanted.is_some() && works.is_none() && !waiting;
             setting(ui, a.name(), if taken { "Déjà prise par un autre logiciel : choisissez-en une autre." } else { "" }, |ui| {
-                if wanted.is_some() && icon_button(ui, icon::CLOSE, theme::DIM, "Retirer cette touche").clicked() {
-                    self.draft.keys.remove(&a);
-                }
                 let text = if waiting { "Appuyez, par exemple Alt+F8" } else { wanted.as_deref().unwrap_or("Aucune") };
                 let color = if taken { theme::AMBER } else { theme::TEXT };
                 if ui.add(wide_button(RichText::new(text).color(color), vec2(180.0, 28.0)).selected(waiting)).clicked() {
                     self.settings.key = Some(a);
+                }
+                if wanted.is_some() && icon_button(ui, icon::CLOSE, theme::DIM, "Retirer cette touche").clicked() {
+                    self.draft.keys.remove(&a);
                 }
             });
             if waiting {

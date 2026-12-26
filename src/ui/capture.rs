@@ -140,7 +140,8 @@ impl App {
             self.scene_tabs(ui);
             if self.state.busy {
                 ui.add(egui::Spinner::new().size(14.0));
-                ui.label(dim("En attente de la capture…"));
+                let choosing = cfg!(not(windows)) && self.state.source.is_none();
+                ui.label(dim(if choosing { "Choisissez dans la fenêtre du bureau…" } else { "Démarrage de la capture…" }));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (i, help) = if self.prefs.preview { (icon::EYE, "Masquer l'aperçu") } else { (icon::EYE_OFF, "Afficher l'aperçu") };
