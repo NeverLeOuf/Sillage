@@ -9,6 +9,10 @@ if [ -z "$FAUX_ECRAN" ]; then
 fi
 if [ -z "$MOTEUR" ]; then exec env MOTEUR=1 "$here/son.sh" "$0" "$@"; fi
 ${PY:-/usr/bin/python3.12} "$here/portail.py" >/tmp/portail.log 2>&1 & sleep 0.7
+# Caméra factice : « jpeg » ou « raw ».
+[ -z "$CAMERA" ] || { f=video/x-raw,format=YUY2,width=1280,height=720,framerate=30/1
+    [ $CAMERA = raw ] && enc= || { enc='! jpegenc'; f=video/x-raw,format=I420,width=1280,height=720,framerate=30/1; }
+    gst-launch-1.0 -q videotestsrc is-live=true pattern=smpte ! $f $enc ! pipewiresink mode=provide stream-properties='p,media.class=Video/Source,node.name=webcam,node.description=Webcam' >/tmp/cam.log 2>&1 & sleep 1; }
 rm -f /tmp/stream.flv
 [ -z "$RTMP" ] || { timeout 60 ffmpeg -v warning -y -listen 1 -i rtmp://127.0.0.1:19350/app/cle -c copy /tmp/stream.flv >/tmp/rtmp.log 2>&1 & sleep 0.5; }
 timeout 100 "$1" moteur "${@:2}"

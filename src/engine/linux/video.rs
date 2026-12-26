@@ -7,7 +7,8 @@ use super::portal::Portal;
 use crate::bits::{to_sample, Codec};
 use crate::engine::output::Picture;
 use crate::engine::api::Thumbnail;
-use crate::engine::video::{output_size, shrink, EncoderSpec, Info, Rate, Shape, PREVIEW_FPS};
+use crate::engine::scene::{Content, Stage, MAX_LAYERS};
+use crate::engine::video::{output_size, copy, shrink, EncoderSpec, Info, Rate, Shape, PREVIEW_FPS};
 use gst::prelude::*;
 use gst_video::prelude::*;
 use gstreamer as gst;
@@ -75,6 +76,7 @@ impl Gpu {
         if fake() {
             let e = match kind {
                 "postproc" => "videoconvertscale",
+                "compositor" => "compositor",
                 "h264enc" => "x264enc",
                 "av1enc" => "svtav1enc",
                 _ => return None,
@@ -92,6 +94,141 @@ impl Gpu {
 
     pub fn supports(&self, c: Codec) -> bool {
         self.factory(encoder_kind(c)).is_some()
+    }
+}
+
+/// Assemble les calques sur la carte. À chaque image de la capture, chaque calque reçoit une image de même
+/// date : l'assembleur n'attend jamais, même si une caméra se bloque.
+struct Composer {
+    size: Mutex<(u32, u32)>,
+    /// Filtres dont la taille est fixée à la première image, avec leur format.
+    outs: Vec<(gst::Element, String)>,
+}
+
+struct Slot {
+    src: gst_app::AppSrc,
+    pad: gst::Pad,
+    /// Image déjà copiée, et ses dimensions.
+    ready: Option<(Arc<Thumbnail>, gst::Buffer)>,
+}
+
+impl Slot {
+    /// `None` : rien à montrer.
+    fn show(&mut self, t: Option<Arc<Thumbnail>>, (x, y, w, h): (i32, i32, i32, i32), z: u32, pts: Option<gst::ClockTime>, dur: Option<gst::ClockTime>) {
+        let t = t.unwrap_or_else(blank);
+        if !self.ready.as_ref().is_some_and(|r| Arc::ptr_eq(&r.0, &t)) {
+            if self.ready.as_ref().is_none_or(|r| (r.0.width, r.0.height) != (t.width, t.height)) {
+                let c = gst::Caps::builder("video/x-raw").field("format", "RGBA").field("width", t.width as i32).field("height", t.height as i32);
+                self.src.set_caps(Some(&c.field("framerate", gst::Fraction::new(0, 1)).build()));
+            }
+            self.ready = Some((t.clone(), gst::Buffer::from_slice(Pixels(t))));
+        }
+        for (k, v) in [("xpos", x), ("ypos", y), ("width", w), ("height", h)] {
+            self.pad.set_property(k, v);
+        }
+        self.pad.set_property("zorder", z);
+        if let Some((_, b)) = &self.ready {
+            // Copie légère : les pixels sont partagés, seule la date change.
+            let mut b = b.copy();
+            if let Some(b) = b.get_mut() {
+                b.set_pts(pts);
+                b.set_duration(dur);
+            }
+            let _ = self.src.push_buffer(b);
+        }
+    }
+}
+
+struct Pixels(Arc<Thumbnail>);
+impl AsRef<[u8]> for Pixels {
+    fn as_ref(&self) -> &[u8] {
+        &self.0.rgba
+    }
+}
+
+fn blank() -> Arc<Thumbnail> {
+    static B: std::sync::OnceLock<Arc<Thumbnail>> = std::sync::OnceLock::new();
+    B.get_or_init(|| Arc::new(Thumbnail { width: 16, height: 16, rgba: vec![0; 16 * 16 * 4] })).clone()
+}
+
+impl Composer {
+    fn insert(pipeline: &gst::Pipeline, gpu: &Gpu, from: &gst::Element, tee: &gst::Element, stage: Stage, surface: &str, fps: u32) -> Res<Arc<Composer>> {
+        let comp = gpu.factory("compositor").and_then(|f| f.create().build().ok());
+        let comp = comp.ok_or("votre carte ne sait pas assembler les calques d'une scène")?;
+        if comp.has_property("start-time-selection") {
+            comp.set_property_from_str("start-time-selection", "first");
+        }
+        // L'assembleur logiciel des essais perd la transparence s'il sort directement en I420.
+        comp.set_property("latency", 40_000_000u64);
+        let text = format!("{},framerate={fps}/1", if fake() { "video/x-raw,format=AYUV" } else { surface });
+        let out = caps(&text)?;
+        pipeline.add_many([&comp, &out]).map_err(|e| e.to_string())?;
+        let mut chain = vec![comp.clone(), out.clone()];
+        let mut outs = vec![(out, text)];
+        if fake() {
+            chain.extend([make("videoconvertscale")?, caps(surface)?]);
+            outs.push((chain[3].clone(), surface.into()));
+            pipeline.add_many(&chain[2..]).map_err(|e| e.to_string())?;
+        }
+        chain.push(tee.clone());
+        gst::Element::link_many(&chain).map_err(|_| "assemblage des calques impossible")?;
+        let pad = || comp.request_pad_simple("sink_%u").ok_or("assemblage des calques impossible");
+        let mut slot = || -> Res<Slot> {
+            let src = gst_app::AppSrc::builder().format(gst::Format::Time).build();
+            pipeline.add(&src).map_err(|e| e.to_string())?;
+            let pad = pad()?;
+            src.static_pad("src").ok_or("calque")?.link(&pad).map_err(|e| e.to_string())?;
+            Ok(Slot { src, pad, ready: None })
+        };
+        // Le fond noir, puis les calques.
+        let slots = Mutex::new((0..=MAX_LAYERS).map(|_| slot()).collect::<Res<Vec<Slot>>>()?);
+        let game = pad()?;
+        let source = from.static_pad("src").ok_or("capture sans sortie")?;
+        // Laisse aux calques le temps d'arriver sans perdre d'image du jeu.
+        let queue = make("queue")?;
+        pipeline.add(&queue).map_err(|e| e.to_string())?;
+        from.link(&queue).map_err(|e| e.to_string())?;
+        queue.static_pad("src").ok_or("calque")?.link(&game).map_err(|_| "assemblage des calques impossible")?;
+        let me = Arc::new(Composer { size: Mutex::new((0, 0)), outs });
+        let c = me.clone();
+        let black = Arc::new(Thumbnail { width: 16, height: 16, rgba: [0, 0, 0, 255].repeat(256) });
+        source.add_probe(gst::PadProbeType::BUFFER, move |_, i| {
+            let Some(b) = i.buffer() else { return gst::PadProbeReturn::Ok };
+            let (pts, dur) = (b.pts(), b.duration());
+            let size = *c.size.lock().unwrap();
+            let mut slots = slots.lock().unwrap();
+            let mut slots = slots.iter_mut();
+            if let Some(s) = slots.next() {
+                s.show(Some(black.clone()), (0, 0, size.0 as i32, size.1 as i32), 0, pts, dur);
+            }
+            let mut shown = false;
+            for (z, p) in stage.layers().iter().enumerate() {
+                let z = z as u32 + 1;
+                if let Content::Capture = p.content {
+                    let (x, y, w, h) = p.fit(size, size);
+                    [("xpos", x), ("ypos", y), ("width", w), ("height", h)].iter().for_each(|(k, v)| game.set_property(k, v));
+                    game.set_property("zorder", z);
+                    shown = true;
+                } else if let Some(s) = slots.next() {
+                    let t = p.picture();
+                    let place = t.as_ref().map_or((0, 0, 16, 16), |t| p.fit((t.width, t.height), size));
+                    s.show(t, place, z, pts, dur);
+                }
+            }
+            game.set_property("alpha", if shown { 1.0 } else { 0.0 });
+            slots.for_each(|s| s.show(None, (0, 0, 16, 16), 50, pts, dur));
+            gst::PadProbeReturn::Ok
+        });
+        Ok(me)
+    }
+
+    fn resize(&self, w: u32, h: u32) {
+        *self.size.lock().unwrap() = (w, h);
+        for (e, format) in &self.outs {
+            if let Ok(c) = format!("{format},width={w},height={h}").parse::<gst::Caps>() {
+                e.set_property("caps", c);
+            }
+        }
     }
 }
 
@@ -157,9 +294,17 @@ impl Capture {
         tee.set_property("allow-not-linked", true);
 
         let pipeline = gst::Pipeline::new();
-        let chain = [&src, &limit, &rate, &steady, &post, &out, &tee];
+        let chain = [&src, &limit, &rate, &steady, &post, &out];
         pipeline.add_many(chain).map_err(|e| e.to_string())?;
+        pipeline.add(&tee).map_err(|e| e.to_string())?;
         gst::Element::link_many(chain).map_err(|_| "la carte graphique refuse ce format d'image")?;
+        let sizes = match &shape.stage {
+            None => {
+                out.link(&tee).map_err(|e| e.to_string())?;
+                None
+            }
+            Some(stage) => Some(Composer::insert(&pipeline, gpu, &out, &tee, stage.clone(), surface, fps)?),
+        };
         // Le son utilise la même horloge : les dates se comparent directement.
         pipeline.use_clock(Some(&gst::SystemClock::obtain()));
 
@@ -176,6 +321,9 @@ impl Capture {
                     let (width, height) = output_size(get("width"), get("height"), shape.max_height);
                     let max_fps = s.get::<gst::Fraction>("max-framerate").ok().map(|r| r.numer() as f64 / r.denom() as f64);
                     let size = format!("{},width={width},height={height}", o.property::<gst::Caps>("caps"));
+                    if let Some(c) = &sizes {
+                        c.resize(width, height);
+                    }
                     if let Ok(c) = size.parse::<gst::Caps>() {
                         o.set_property("caps", c);
                     }
@@ -283,10 +431,7 @@ impl Capture {
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |s| {
                         let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        if let Some(t) = pixels(&sample, |data, w, h, stride| {
-                            let rgba = (0..h).flat_map(|y| &data[y * stride..y * stride + w * 4]).copied().collect();
-                            Thumbnail { width: w as u32, height: h as u32, rgba }
-                        }) {
+                        if let Some(t) = pixels(&sample, copy) {
                             frame(t);
                         }
                         Ok(gst::FlowSuccess::Ok)
@@ -359,7 +504,7 @@ impl Drop for Capture {
     }
 }
 
-fn describe(m: &gst::Message) -> String {
+pub fn describe(m: &gst::Message) -> String {
     match m.view() {
         gst::MessageView::Error(e) => {
             let text = e.error().to_string();

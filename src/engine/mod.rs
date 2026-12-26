@@ -8,6 +8,7 @@ pub mod core;
 mod fake;
 pub mod live;
 pub mod output;
+pub mod scene;
 pub mod video;
 
 /// Ce qui dépend du système, avec les mêmes fonctions des deux côtés.

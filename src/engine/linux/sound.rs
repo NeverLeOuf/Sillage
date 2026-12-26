@@ -84,7 +84,15 @@ fn sides(channel: &str) -> &'static [&'static str] {
 
 /// Les micros, puis les programmes qui jouent du son.
 pub fn list() -> (Vec<Device>, Vec<String>) {
-    let found: Rc<RefCell<(Vec<Device>, Vec<String>)>> = Rc::default();
+    let (mics, apps, _) = devices();
+    (mics, apps)
+}
+
+type Found = (Vec<Device>, Vec<String>, Vec<Device>);
+
+/// Micros, programmes qui jouent du son et caméras.
+pub fn devices() -> Found {
+    let found: Rc<RefCell<Found>> = Rc::default();
     let look = || -> Result<(), pw::Error> {
         pw::init();
         let main = pw::main_loop::MainLoopRc::new(None)?;
@@ -98,9 +106,11 @@ pub fn list() -> (Vec<Device>, Vec<String>) {
                 let Some(p) = g.props.filter(|_| g.type_ == ObjectType::Node) else { return };
                 let id = p.get("node.name").unwrap_or("");
                 match p.get("media.class") {
-                    Some("Audio/Source" | "Audio/Source/Virtual") => {
+                    Some(class @ ("Audio/Source" | "Audio/Source/Virtual" | "Video/Source")) => {
                         let name = p.get("node.description").or(p.get("node.nick")).unwrap_or(id);
-                        f.borrow_mut().0.push(Device { id: id.into(), name: name.into() });
+                        let d = Device { id: id.into(), name: name.into() };
+                        let mut f = f.borrow_mut();
+                        if class == "Video/Source" { f.2.push(d) } else { f.0.push(d) }
                     }
                     Some("Stream/Output/Audio") if !id.contains("sillage-bip") => {
                         f.borrow_mut().1.push(p.get("application.name").unwrap_or(id).to_lowercase());
@@ -120,10 +130,10 @@ pub fn list() -> (Vec<Device>, Vec<String>) {
         Ok(())
     };
     let _ = look();
-    let (mics, mut apps) = found.take();
+    let (mics, mut apps, cameras) = found.take();
     apps.sort();
     apps.dedup();
-    (mics, apps)
+    (mics, apps, cameras)
 }
 
 fn run(what: Listen, sink: Sink, stop: pw::channel::Receiver<()>) -> Result<(), pw::Error> {

@@ -1,6 +1,7 @@
 //! Réglages d'encodage et petites images, communs aux deux systèmes.
 
 use super::api::Thumbnail;
+use super::scene::Stage;
 use crate::bits::Codec;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,21 +38,18 @@ pub fn output_size(w: u32, h: u32, max: Option<u32>) -> (u32, u32) {
 pub const PREVIEW_FPS: u32 = 30;
 
 /// Ce que la capture doit produire.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Default)]
 pub struct Shape {
     pub fps: u32,
     pub max_height: Option<u32>,
+    /// Calques à assembler. `None` : la capture va directement à l'encodeur.
+    pub stage: Option<Stage>,
 }
 
 /// Écrit une image PNG.
 pub fn write_png(path: &std::path::Path, t: &Thumbnail) -> Result<(), String> {
-    let run = || -> Result<(), png::EncodingError> {
-        let mut e = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), t.width, t.height);
-        e.set_color(png::ColorType::Rgba);
-        e.set_depth(png::BitDepth::Eight);
-        e.write_header()?.write_image_data(&t.rgba)
-    };
-    run().map_err(|e| format!("image non écrite : {e}"))
+    let r = image::save_buffer_with_format(path, &t.rgba, t.width, t.height, image::ColorType::Rgba8, image::ImageFormat::Png);
+    r.map_err(|e| format!("image non écrite : {e}"))
 }
 
 /// Taille de l'aperçu : 960 pixels de large au plus, dimensions paires.
@@ -60,9 +58,19 @@ pub fn preview_size(w: u32, h: u32) -> (u32, u32) {
     (pw, (h * pw / w.max(1)).max(2) & !1)
 }
 
+/// Copie une image RGBA en retirant l'espace en fin de ligne.
+pub fn copy(data: &[u8], w: usize, h: usize, stride: usize) -> Thumbnail {
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    (0..h).for_each(|y| rgba.extend_from_slice(&data[y * stride..y * stride + w * 4]));
+    Thumbnail { width: w as u32, height: h as u32, rgba }
+}
+
 /// Réduit une image RGBA à 640 pixels de large au plus, en moyennant les pixels.
 pub fn shrink(data: &[u8], w: usize, h: usize, stride: usize) -> Thumbnail {
     let tw = w.min(640);
+    if tw == w {
+        return copy(data, w, h, stride);
+    }
     let th = (h * tw / w).max(1);
     let mut rgba = Vec::with_capacity(tw * th * 4);
     for y in 0..th {

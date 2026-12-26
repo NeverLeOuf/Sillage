@@ -13,7 +13,7 @@ pub fn run(source: &mut SavedSource, mut line: impl FnMut(String)) -> Result<(),
     platform::describe(&mut line);
     let (mut good, mut all) = (0, 0);
     for fps in [60, 120] {
-        let c = match platform::open(source, Shape { fps, max_height: None }, &mut line, |_| {}) {
+        let c = match platform::open(source, Shape { fps, ..Default::default() }, &mut line, |_| {}) {
             Ok(c) => c,
             Err(e) => {
                 line(format!("{fps} images/s : ÉCHEC, {e}"));

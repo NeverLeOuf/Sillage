@@ -2,9 +2,11 @@
 
 pub mod aac;
 pub mod amf;
+pub mod camera;
 #[allow(warnings)]
 mod amf_sys;
 pub mod desktop;
+pub mod compose;
 mod keys;
 pub mod remote;
 pub mod sound;

@@ -14,7 +14,7 @@ windows-time = "0.101"
 version = "0.101"
 features = [
     "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11",
-    "Win32_Devices_FunctionDiscovery", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
+    "Win32_Devices_FunctionDiscovery", "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
     "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Storage_FileSystem",
     "Win32_System_Com_StructuredStorage", "Win32_System_Console", "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Performance",
@@ -47,4 +47,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1.0.12"
 bytes = "1.12.2"
 nnnoiseless = { version = "0.5.2", default-features = false }
-png = "0.18.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+ab_glyph = "0.2.33"

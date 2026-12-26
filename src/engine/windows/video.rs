@@ -4,13 +4,14 @@
 //! Une seule capture sert à tout. Chaque sortie ajoute ou retire son encodeur sans toucher aux autres.
 
 use super::amf::Encoder;
+use super::compose::Canvas;
 use super::sound::now;
 use super::target::Target;
 use super::{Ctx, Res};
 use crate::bits::to_sample;
 use crate::engine::api::Thumbnail;
 use crate::engine::output::Picture;
-use crate::engine::video::{output_size, shrink, EncoderSpec, Info, Shape, PREVIEW_FPS};
+use crate::engine::video::{copy, output_size, shrink, EncoderSpec, Info, Shape, PREVIEW_FPS};
 use crate::log;
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
@@ -279,7 +280,7 @@ unsafe fn texture(f: &Direct3D11CaptureFrame) -> Res<ID3D11Texture2D> {
 }
 
 /// Texture que le processeur peut lire, de la même taille que `from`.
-unsafe fn readable(dev: &ID3D11Device, from: &ID3D11Texture2D) -> Res<ID3D11Texture2D> {
+pub unsafe fn readable(dev: &ID3D11Device, from: &ID3D11Texture2D) -> Res<ID3D11Texture2D> {
     let mut d = D3D11_TEXTURE2D_DESC::default();
     from.GetDesc(&mut d);
     (d.Usage, d.BindFlags, d.MiscFlags) = (D3D11_USAGE_STAGING, 0, 0);
@@ -290,7 +291,7 @@ unsafe fn readable(dev: &ID3D11Device, from: &ID3D11Texture2D) -> Res<ID3D11Text
 }
 
 /// Lit une texture BVR et la rend en RVB. `f` reçoit les pixels, la largeur, la hauteur et les octets par ligne.
-unsafe fn read(ctx: &ID3D11DeviceContext, t: &ID3D11Texture2D, f: impl FnOnce(&[u8], usize, usize, usize) -> Thumbnail) -> Res<Thumbnail> {
+pub unsafe fn read(ctx: &ID3D11DeviceContext, t: &ID3D11Texture2D, f: impl FnOnce(&[u8], usize, usize, usize) -> Thumbnail) -> Res<Thumbnail> {
     let mut d = D3D11_TEXTURE2D_DESC::default();
     t.GetDesc(&mut d);
     let mut m = D3D11_MAPPED_SUBRESOURCE::default();
@@ -336,10 +337,7 @@ impl Preview {
         }
         self.next = Instant::now() + Duration::from_micros(1_000_000 / PREVIEW_FPS as u64 - 2_000);
         if self.pending {
-            (self.view.frame)(read(&g.ctx, &self.copy, |data, w, h, stride| {
-                let rgba = (0..h).flat_map(|y| &data[y * stride..y * stride + w * 4]).copied().collect();
-                Thumbnail { width: w as u32, height: h as u32, rgba }
-            })?);
+            (self.view.frame)(read(&g.ctx, &self.copy, copy)?);
         }
         self.conv.run(from, 0)?;
         g.ctx.CopyResource(&self.copy, &self.conv.outs[0].0);
@@ -514,13 +512,23 @@ impl Drop for Capture {
 
 type Ready = Option<mpsc::Sender<Res<(Info, ID3D11Device)>>>;
 
+/// Une image de sortie que ni la dernière image ni un encodeur n'utilise.
+fn free_slot(lanes: &Mutex<Vec<Arc<Lane>>>, current: Option<usize>) -> Option<usize> {
+    let lanes = lanes.lock().unwrap();
+    let busy: Vec<usize> = lanes.iter().flat_map(|l| l.waiting.lock().unwrap().iter().map(|w| w.0).collect::<Vec<_>>()).collect();
+    (0..RING).find(|i| Some(*i) != current && !busy.contains(i))
+}
+
 unsafe fn run(target: Target, shape: Shape, outputs: &Outputs, stop: &AtomicBool, ready: &mut Ready) -> Res<()> {
     let (fps, lanes) = (shape.fps, &outputs.lanes);
     let mut g = Grab::open(target, true)?;
     // La taille est fixée ici. Si la fenêtre change ensuite, l'image est mise à l'échelle : un
     // fichier vidéo ne peut pas changer de taille en route.
     let (w, h) = output_size(g.size.Width as u32, g.size.Height as u32, shape.max_height);
-    let mut conv = Converter::new(&g.dev, &g.ctx, g.size, (w, h), fps, RING, false)?;
+    let mut canvas = if shape.stage.is_some() { Some(Canvas::new(&g.dev, (w, h))?) } else { None };
+    // Assemblée, l'image a déjà la bonne taille.
+    let source = |s: SizeInt32| if shape.stage.is_some() { SizeInt32 { Width: w as i32, Height: h as i32 } } else { s };
+    let mut conv = Converter::new(&g.dev, &g.ctx, source(g.size), (w, h), fps, RING, false)?;
     let _ = g.session.SetIsCursorCaptureEnabled(true);
     let half = Duration::from_nanos(500_000_000 / fps as u64);
     let _ = g.session.SetMinUpdateInterval(windows_time::TimeSpan::try_from(half).unwrap_or_default());
@@ -545,15 +553,25 @@ unsafe fn run(target: Target, shape: Shape, outputs: &Outputs, stop: &AtomicBool
                 drop(f);
                 conv.ins.clear();
                 g.pool.Recreate(&g.rt, FORMAT, 2, size).ctx("Changement de résolution")?;
-                conv.fit(size);
+                conv.fit(source(size));
+            } else if canvas.is_some() {
+                held = Some(f);
             } else {
-                let busy: Vec<usize> = lanes.lock().unwrap().iter().flat_map(|l| l.waiting.lock().unwrap().iter().map(|w| w.0).collect::<Vec<_>>()).collect();
-                if let Some(i) = (0..RING).find(|i| Some(*i) != slot && !busy.contains(i)) {
+                if let Some(i) = free_slot(lanes, slot) {
                     conv.run(&texture(&f)?, i)?;
                     slot = Some(i);
                     // Gardée jusqu'à la prochaine : la carte peut encore être en train de la lire.
                     held = Some(f);
                 }
+            }
+        }
+        // Une caméra bouge même si le jeu est figé : la scène est redessinée à chaque image de la vidéo.
+        if let (Some(c), Some(stage), Some(f)) = (&mut canvas, &shape.stage, &held) {
+            let now = (start.0.elapsed().as_secs_f64() * fps as f64 + 0.1) as u64;
+            if let Some(i) = free_slot(lanes, slot).filter(|_| slot.is_none() || now >= tick) {
+                c.draw(&texture(f)?, (g.size.Width as u32, g.size.Height as u32), &stage.layers())?;
+                conv.run(&c.texture, i)?;
+                slot = Some(i);
             }
         }
         let Some(cur) = slot else {

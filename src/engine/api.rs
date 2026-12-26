@@ -39,6 +39,10 @@ pub enum Command {
     StartStream,
     StopStream,
     SetAudio(Track, AudioTrack),
+    /// Affiche une scène, même pendant un enregistrement ou un stream.
+    SetScene(usize),
+    /// Met à jour `State::cameras`.
+    ListCameras,
     /// Met à jour `State::mics` et `State::sound_apps`. À envoyer en ouvrant leurs listes.
     ListSound,
     DismissAlert,
@@ -59,13 +63,16 @@ pub enum Action {
     Screenshot,
     Stream,
     MuteMic,
+    /// Passe à la scène suivante.
+    NextScene,
     /// À maintenir pour parler, avec `Settings::push_to_talk`.
     Talk,
 }
 
 impl Action {
-    pub const ALL: [Action; 8] = [
-        Action::Clip, Action::Record, Action::Pause, Action::Mark, Action::Screenshot, Action::Stream, Action::MuteMic, Action::Talk,
+    pub const ALL: [Action; 9] = [
+        Action::Clip, Action::Record, Action::Pause, Action::Mark, Action::Screenshot, Action::Stream, Action::MuteMic,
+        Action::NextScene, Action::Talk,
     ];
 
     pub fn name(self) -> &'static str {
@@ -77,6 +84,7 @@ impl Action {
             Action::Screenshot => "Prendre une capture d'écran",
             Action::Stream => "Lancer ou arrêter le stream",
             Action::MuteMic => "Couper ou rouvrir le micro",
+            Action::NextScene => "Passer à la scène suivante",
             Action::Talk => "Maintenir pour parler",
         }
     }
@@ -127,6 +135,35 @@ pub enum Service {
     Custom,
 }
 
+/// Une disposition nommée. Tant que toutes les scènes ne montrent que le jeu en plein cadre, l'image va
+/// directement à l'encodeur ; sinon la carte assemble les calques, ce qui lui coûte un peu.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Scene {
+    pub name: String,
+    /// Du dessous au-dessus. Une seule capture, et 6 autres calques au plus.
+    pub layers: Vec<Layer>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Layer {
+    pub kind: LayerKind,
+    /// Gauche, haut, largeur et hauteur, de 0 à 1. Le contenu y est centré sans être déformé.
+    pub rect: [f32; 4],
+    pub visible: bool,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum LayerKind {
+    /// Le jeu ou l'écran choisi.
+    Capture,
+    /// `Device::id`, parmi `State::cameras`.
+    Camera(String),
+    /// PNG ou JPEG.
+    Image(PathBuf),
+    /// Couleur : rouge, vert, bleu, opacité.
+    Text { text: String, color: [u8; 4] },
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -154,6 +191,10 @@ pub struct Settings {
     pub separate_tracks: bool,
     /// De 15 à 300.
     pub clip_seconds: u32,
+    /// Jamais vide.
+    pub scenes: Vec<Scene>,
+    /// Scène affichée.
+    pub scene: usize,
     /// `None` : dossier Vidéos/Sillage.
     pub folder: Option<PathBuf>,
     pub service: Service,
@@ -179,6 +220,8 @@ impl Default for Settings {
             keys: [(Action::Clip, "Alt+F10".into()), (Action::Record, "Alt+F9".into())].into(),
             separate_tracks: true,
             clip_seconds: 30,
+            scenes: vec![Scene { name: "Jeu".into(), layers: vec![Layer { kind: LayerKind::Capture, rect: [0.0, 0.0, 1.0, 1.0], visible: true }] }],
+            scene: 0,
             folder: None,
             service: Service::Twitch,
             stream_url: String::new(),
@@ -208,6 +251,7 @@ pub struct State {
     /// Niveau de chaque piste, de 0 à 1. À zéro quand rien ne tourne.
     pub levels: [f32; 3],
     pub mics: Vec<Device>,
+    pub cameras: Vec<Device>,
     /// Programmes qui jouent du son en ce moment, en minuscules.
     pub sound_apps: Vec<String>,
     pub mic_muted: bool,

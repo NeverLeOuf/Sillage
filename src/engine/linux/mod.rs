@@ -1,6 +1,7 @@
 //! Linux : portail du bureau, PipeWire et VA-API.
 
 pub mod aac;
+pub mod camera;
 pub mod desktop;
 mod portal;
 pub mod remote;
@@ -40,7 +41,7 @@ pub fn open(saved: &mut SavedSource, shape: Shape, mut note: impl FnMut(String),
     let mut attempt = |direct| {
         let p = Portal::open(saved.kind, saved.token.as_deref())?;
         saved.token = p.token.clone();
-        video::Capture::start(p, &gpu, shape, direct, failed.clone())
+        video::Capture::start(p, &gpu, shape.clone(), direct, failed.clone())
     };
     match attempt(true) {
         Err(e) if !e.contains("choisi") => {

@@ -88,6 +88,8 @@ fn engine_script(words: impl Iterator<Item = String>) {
             "repere" => Command::Mark,
             "photo" => Command::Screenshot,
             "muet" => Command::MuteMic(true),
+            "cameras" => Command::ListCameras,
+            "scene-suivante" => Command::SetScene((set.scene + 1) % set.scenes.len()),
             "test" => Command::Check,
             "stream" => Command::StartStream,
             "fin-stream" => Command::StopStream,
@@ -114,6 +116,27 @@ fn engine_script(words: impl Iterator<Item = String>) {
                     Some(("micro", v)) => set.mic = Some(v.into()),
                     Some(("voix", v)) => set.voice_app = Some(v.into()),
                     Some(("bruit", v)) => set.mic_denoise = v == "oui",
+                    // Un calque de plus sur la scène en cours : camera=nom@x,y,l,h image=chemin@... texte=mots@...
+                    Some((k @ ("camera" | "image-calque" | "texte" | "capture"), v)) => {
+                        let (what, at) = v.rsplit_once('@').unwrap_or((v, "0,0,1,1"));
+                        let n: Vec<f32> = at.split(',').filter_map(|x| x.parse().ok()).collect();
+                        let kind = match k {
+                            "camera" => LayerKind::Camera(what.into()),
+                            "image-calque" => LayerKind::Image(what.into()),
+                            "texte" => LayerKind::Text { text: what.replace('_', " "), color: [255, 255, 255, 255] },
+                            _ => LayerKind::Capture,
+                        };
+                        let scene = set.scene;
+                        let layers = &mut set.scenes[scene].layers;
+                        if kind == LayerKind::Capture {
+                            layers.retain(|l| l.kind != kind);
+                        }
+                        layers.push(Layer { kind, rect: n.try_into().unwrap_or([0.0, 0.0, 1.0, 1.0]), visible: true });
+                    }
+                    Some(("nouvelle-scene", v)) => {
+                        set.scenes.push(Scene { name: v.into(), layers: vec![] });
+                        set.scene = set.scenes.len() - 1;
+                    }
                     Some(("fps", v)) => set.fps = v.parse().unwrap_or(set.fps),
                     Some(("url", v)) => (set.service, set.stream_url) = (Service::Custom, v.into()),
                     Some(("cle", v)) => set.stream_key = v.into(),

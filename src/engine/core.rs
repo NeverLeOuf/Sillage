@@ -7,7 +7,8 @@ use super::audio::{Block, Listen, Mixer, Sink, Tracks, MIC_TAIL};
 use super::live::Live;
 use super::check;
 use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
-use super::platform::{self, desktop, remote, sound};
+use super::platform::{self, camera, desktop, remote, sound};
+use super::scene::{plain, Stage};
 use super::video::{preview_size, write_png, EncoderSpec, Rate, Shape};
 use super::Engine;
 use crate::bits::Codec;
@@ -36,6 +37,8 @@ pub enum Msg {
     Remote(String),
     Checked(SavedSource, Res<()>),
     Sounds(Vec<Device>, Vec<String>),
+    Cameras(Vec<Device>),
+    CameraLost(String),
     /// Une nouvelle image d'aperçu est prête : il suffit de prévenir l'interface.
     Preview,
 }
@@ -157,6 +160,8 @@ struct Session {
     preview: Option<platform::video::Branch>,
     format: Format,
     mixer: Arc<Mutex<Mixer>>,
+    /// `None` : la capture va directement à l'encodeur.
+    stage: Option<Stage>,
     stop: Arc<AtomicBool>,
     mix: Option<std::thread::JoinHandle<()>>,
     sink: Sink,
@@ -167,6 +172,8 @@ struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Ferme les caméras tout de suite.
+        self.stage.iter().for_each(Stage::clear);
         if let Some(t) = self.mix.take() {
             let _ = t.join();
         }
@@ -337,6 +344,7 @@ impl Core {
                     "repere" => self.pressed(Action::Mark, true),
                     "photo" => self.pressed(Action::Screenshot, true),
                     "stream" => self.pressed(Action::Stream, true),
+                    "scene" => self.pressed(Action::NextScene, true),
                     "micro" => self.pressed(Action::MuteMic, true),
                     "clips" => self.command(Command::SetReplay(!replay)),
                     _ => {
@@ -346,6 +354,14 @@ impl Core {
                 }
             }
             Msg::Preview => Ok(()),
+            Msg::Cameras(list) => {
+                self.edit(|s| s.cameras = list);
+                Ok(())
+            }
+            Msg::CameraLost(e) => {
+                self.alert(Level::Warning, format!("{e}. La vidéo continue sans elle."));
+                Ok(())
+            }
             Msg::Sounds(mics, apps) => {
                 self.edit(|s| (s.mics, s.sound_apps) = (mics, apps));
                 Ok(())
@@ -391,6 +407,10 @@ impl Core {
                 Ok(())
             }
             Command::SetSettings(mut n) => {
+                if n.scenes.is_empty() {
+                    n.scenes = Settings::default().scenes;
+                }
+                n.scene = n.scene.min(n.scenes.len() - 1);
                 n.fps = n.fps.clamp(24, 240);
                 n.clip_seconds = n.clip_seconds.clamp(15, 300);
                 n.record_kbps = n.record_kbps.clamp(2_000, 200_000);
@@ -422,11 +442,24 @@ impl Core {
                 }
                 // La fréquence et les pistes sont fixées au lancement de la capture : si elle ne sert
                 // qu'à l'aperçu, on la relance pour que le prochain enregistrement en tienne compte.
-                let on = |s: &Settings| (s.fps, s.max_height, s.separate_tracks, s.audio.map(|a| a.enabled));
+                let on = |s: &Settings| (s.fps, s.max_height, plain(&s.scenes), s.separate_tracks, s.audio.map(|a| a.enabled));
                 if on(&old) != on(&n) && !self.used() && self.session.take().is_some() {
                     self.show_preview();
                 }
+                if (&old.scenes, old.scene) != (&n.scenes, n.scene) {
+                    self.show_scene();
+                }
                 save("reglages.json", &n)
+            }
+            Command::SetScene(i) => {
+                let mut n = self.settings();
+                n.scene = i;
+                self.command(Command::SetSettings(n))
+            }
+            Command::ListCameras => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || drop(tx.send(Msg::Cameras(camera::list()))));
+                Ok(())
             }
             Command::SetPreview(on) => {
                 self.watch = on;
@@ -550,8 +583,31 @@ impl Core {
             Action::Stream if live => Command::StopStream,
             Action::Stream => Command::StartStream,
             Action::MuteMic => Command::MuteMic(!muted),
+            Action::NextScene => {
+                let s = self.settings();
+                Command::SetScene((s.scene + 1) % s.scenes.len().max(1))
+            }
             Action::Talk => return Ok(()),
         })
+    }
+
+    /// Affiche la scène en cours dans la capture, si elle tourne.
+    fn show_scene(&self) {
+        let Some(s) = &self.session else { return };
+        let set = self.settings();
+        let Some(scene) = set.scenes.get(set.scene) else { return };
+        let Some(stage) = &s.stage else {
+            if !plain(&set.scenes) {
+                self.alert(Level::Warning, "Les calques apparaîtront au prochain enregistrement : celui-ci a commencé sans eux.");
+            }
+            return;
+        };
+        let tx = self.tx.clone();
+        let size = (s.capture.info.width, s.capture.info.height);
+        let errors = stage.show(scene, size, move |e| drop(tx.send(Msg::CameraLost(e))));
+        if !errors.is_empty() {
+            self.alert(Level::Warning, format!("Scène incomplète : {}.", errors.join(" ; ")));
+        }
     }
 
     /// Ouvre ou ferme le micro selon la touche « parler » et la coupure.
@@ -685,6 +741,7 @@ impl Core {
             self.edit(|s| s.busy = false);
             self.session = Some(r?);
             self.open_mic();
+            self.show_scene();
         }
         self.session.as_mut().ok_or_else(|| "capture indisponible".into())
     }
@@ -694,7 +751,9 @@ impl Core {
         let set = self.settings();
         self.number += 1;
         let (n, tx) = (self.number, self.tx.clone());
-        let capture = platform::open(&mut saved, Shape { fps: set.fps, max_height: set.max_height }, |l| crate::log_line(&l), move |e| {
+        let stage = (!plain(&set.scenes)).then(Stage::default);
+        let shape = Shape { fps: set.fps, max_height: set.max_height, stage: stage.clone() };
+        let capture = platform::open(&mut saved, shape, |l| crate::log_line(&l), move |e| {
             let _ = tx.send(Msg::CaptureLost(n, e));
         });
         // Même après un échec, le jeton a pu changer.
@@ -735,7 +794,7 @@ impl Core {
                 }
             }
         });
-        Ok(Session { capture, local: None, live: None, preview: None, format, mixer, stop, mix: mix.ok(), sink, sound })
+        Ok(Session { capture, local: None, live: None, preview: None, format, mixer, stage, stop, mix: mix.ok(), sink, sound })
     }
 
     /// Ajoute l'encodeur commun à l'enregistrement et aux clips.

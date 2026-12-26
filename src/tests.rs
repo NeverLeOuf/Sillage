@@ -213,6 +213,7 @@ fn windows_pc() {
     for k in [SourceKind::Screen, SourceKind::Window] {
         println!("{k:?} : {:?}", choices(k));
     }
+    println!("caméras : {:?}", camera::list());
     println!("sons : {:?}", sound::list());
     let r = choose(SourceKind::Screen);
     println!("écran : {r:?}");
@@ -222,7 +223,7 @@ fn windows_pc() {
         println!("{} : {r:?}", c.title);
     }
     let mut saved = choose(SourceKind::Screen).unwrap().0;
-    let c = open(&mut saved, crate::engine::video::Shape { fps: 60, max_height: Some(720) }, |l| println!("{l}"), |e| println!("arrêt : {e}"));
+    let c = open(&mut saved, crate::engine::video::Shape { fps: 60, max_height: Some(720), stage: None }, |l| println!("{l}"), |e| println!("arrêt : {e}"));
     println!("capture : {:?}", c.map(|c| c.info.clone()));
     let heard: Arc<Mutex<[usize; 3]>> = Arc::default();
     let h = heard.clone();
@@ -298,4 +299,44 @@ fn key_names() {
     assert_eq!(parse_key("Alt+F10").map(|k| (k.0 .0, k.1)), Some((1, 0x79)));
     assert_eq!(parse_key("ctrl + maj + m").map(|k| (k.0 .0, k.1)), Some((6, b'M' as u16)));
     assert!(parse_key("Alt+Nimporte").is_none() && parse_key("Ctrl").is_none());
+}
+
+/// Assemble une scène avec Direct2D sur la carte logicielle de Windows et vérifie quelques pixels.
+#[cfg(windows)]
+#[test]
+fn compose_scene() {
+    use crate::engine::{api::*, platform::{compose::Canvas, video::*}, scene::*, video::copy};
+    use std::sync::Arc;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*};
+    unsafe {
+        let (mut dev, mut ctx) = (None, None);
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)).unwrap();
+        let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+        // Un « jeu » rouge, en BVR.
+        let pixels = [0u8, 0, 255, 255].repeat(640 * 360);
+        let d = D3D11_TEXTURE2D_DESC {
+            Width: 640, Height: 360, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default()
+        };
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr() as _, SysMemPitch: 640 * 4, SysMemSlicePitch: 0 };
+        let mut game = None;
+        dev.CreateTexture2D(&d, Some(&init), Some(&mut game)).unwrap();
+        let blue = Thumbnail { width: 10, height: 10, rgba: [0, 0, 255, 128].repeat(100) };
+        let layers = [
+            Placed { content: Content::Capture, rect: [0.0, 0.0, 0.5, 0.5] },
+            Placed { content: Content::Picture(Arc::new(blue)), rect: [0.25, 0.0, 0.5, 0.5] },
+        ];
+        let mut c = Canvas::new(&dev, (1280, 720)).unwrap();
+        c.draw(&game.unwrap(), (640, 360), &layers).unwrap();
+        let out = readable(&dev, &c.texture).unwrap();
+        ctx.CopyResource(&out, &c.texture);
+        let t = read(&ctx, &out, copy).unwrap();
+        let at = |x: usize, y: usize| [0, 1, 2].map(|i| t.rgba[(y * 1280 + x) * 4 + i]);
+        println!("{:?} {:?} {:?} {:?}", at(100, 100), at(600, 100), at(700, 100), at(100, 600));
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) < 6);
+        assert!(near(at(100, 100), [255, 0, 0]) && near(at(600, 100), [127, 0, 128]));
+        assert!(near(at(700, 100), [0, 0, 128]) && near(at(100, 600), [0, 0, 0]));
+    }
 }
