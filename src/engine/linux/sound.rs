@@ -2,8 +2,8 @@
 //! reliée à l'entrée « jeu » ou « voix » ; PipeWire fait lui-même le mélange et la conversion en 48 kHz.
 //! Rien n'est modifié dans les réglages du bureau : les liens s'ajoutent, puis disparaissent avec nous.
 
-use crate::engine::api::Track;
-use crate::engine::audio::Sink;
+use crate::engine::api::{Device, Track};
+use crate::engine::audio::{Listen, Sink};
 use pipewire as pw;
 use pw::spa::param::audio::{AudioFormat, AudioInfoRaw};
 use pw::spa::pod::{serialize::PodSerializer, Object, Pod, Value};
@@ -31,12 +31,12 @@ pub struct Sound {
 
 impl Sound {
     /// `failed` est appelé si PipeWire ne répond pas ou se coupe.
-    pub fn start(sink: Sink, failed: impl Fn(String) + Send + 'static) -> Sound {
+    pub fn start(what: Listen, sink: Sink, failed: impl Fn(String) + Send + 'static) -> Sound {
         let (stop, rx) = pw::channel::channel();
         let thread = std::thread::Builder::new()
             .name("son".into())
             .spawn(move || {
-                if let Err(e) = run(sink, rx) {
+                if let Err(e) = run(what, sink, rx) {
                     failed(format!("le son n'est pas disponible : {e}"));
                 }
             })
@@ -82,7 +82,51 @@ fn sides(channel: &str) -> &'static [&'static str] {
     }
 }
 
-fn run(sink: Sink, stop: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
+/// Les micros, puis les programmes qui jouent du son.
+pub fn list() -> (Vec<Device>, Vec<String>) {
+    let found: Rc<RefCell<(Vec<Device>, Vec<String>)>> = Rc::default();
+    let look = || -> Result<(), pw::Error> {
+        pw::init();
+        let main = pw::main_loop::MainLoopRc::new(None)?;
+        let context = pw::context::ContextRc::new(&main, None)?;
+        let core = context.connect_rc(None)?;
+        let registry = core.get_registry_rc()?;
+        let f = found.clone();
+        let _registry = registry
+            .add_listener_local()
+            .global(move |g| {
+                let Some(p) = g.props.filter(|_| g.type_ == ObjectType::Node) else { return };
+                let id = p.get("node.name").unwrap_or("");
+                match p.get("media.class") {
+                    Some("Audio/Source" | "Audio/Source/Virtual") => {
+                        let name = p.get("node.description").or(p.get("node.nick")).unwrap_or(id);
+                        f.borrow_mut().0.push(Device { id: id.into(), name: name.into() });
+                    }
+                    Some("Stream/Output/Audio") if !id.contains("sillage-bip") => {
+                        f.borrow_mut().1.push(p.get("application.name").unwrap_or(id).to_lowercase());
+                    }
+                    _ => {}
+                }
+            })
+            .register();
+        // PipeWire répond à « sync » après avoir tout listé. Une seconde au plus s'il ne répond pas.
+        let asked = core.sync(0)?;
+        let m = main.clone();
+        let _core = core.add_listener_local().done(move |_, seq| if seq == asked { m.quit() }).register();
+        let m = main.clone();
+        let timer = main.loop_().add_timer(move |_| m.quit());
+        let _ = timer.update_timer(Some(std::time::Duration::from_secs(1)), None);
+        main.run();
+        Ok(())
+    };
+    let _ = look();
+    let (mics, mut apps) = found.take();
+    apps.sort();
+    apps.dedup();
+    (mics, apps)
+}
+
+fn run(what: Listen, sink: Sink, stop: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
     pw::init();
     let main = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main, None)?;
@@ -109,7 +153,7 @@ fn run(sink: Sink, stop: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
 
     let mut streams = vec![];
     for track in Track::ALL {
-        streams.push(capture(&core, track, sink.clone())?);
+        streams.push(capture(&core, track, what.mic.as_deref(), sink.clone())?);
     }
     let ours: Rc<Vec<(Track, pw::stream::StreamRc)>> = Rc::new(streams.iter().map(|s| (s.0, s.1.clone())).collect());
 
@@ -118,6 +162,10 @@ fn run(sink: Sink, stop: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
         .add_listener_local()
         .global({
             let (graph, core, ours) = (graph.clone(), core.clone(), ours.clone());
+            let is_voice = move |name: &str| match &what.voice {
+                Some(v) => name.contains(v.as_str()),
+                None => VOICE.iter().any(|v| name.contains(v)),
+            };
             move |g| {
                 let Some(p) = g.props else { return };
                 let mut graph = graph.borrow_mut();
@@ -126,7 +174,7 @@ fn run(sink: Sink, stop: pw::channel::Receiver<()>) -> Result<(), pw::Error> {
                         let name = format!("{} {}", p.get("application.name").unwrap_or(""), p.get("node.name").unwrap_or("")).to_lowercase();
                         // Les bips de Sillage ne doivent pas s'entendre dans la vidéo.
                         if !name.contains("sillage-bip") {
-                            let track = if VOICE.iter().any(|v| name.contains(v)) { Track::Voice } else { Track::Game };
+                            let track = if is_voice(&name) { Track::Voice } else { Track::Game };
                             graph.nodes.insert(g.id, Node { track });
                         }
                     }
@@ -192,7 +240,7 @@ fn connect(core: &pw::core::CoreRc, g: &mut Graph, ours: &[(Track, pw::stream::S
 
 type Stream = (Track, pw::stream::StreamRc, pw::stream::StreamListener<()>);
 
-fn capture(core: &pw::core::CoreRc, track: Track, sink: Sink) -> Result<Stream, pw::Error> {
+fn capture(core: &pw::core::CoreRc, track: Track, mic: Option<&str>, sink: Sink) -> Result<Stream, pw::Error> {
     let name = match track {
         Track::Game => "Sillage (jeu)",
         Track::Mic => "Sillage (micro)",
@@ -210,6 +258,9 @@ fn capture(core: &pw::core::CoreRc, track: Track, sink: Sink) -> Result<Stream, 
     };
     if track != Track::Mic {
         props.insert("node.autoconnect", "false");
+    } else if let Some(m) = mic {
+        // Micro absent : PipeWire prend celui par défaut.
+        props.insert("target.object", m);
     }
     let stream = pw::stream::StreamRc::new(core.clone(), name, props)?;
     let listener = stream

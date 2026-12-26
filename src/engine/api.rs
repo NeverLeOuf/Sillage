@@ -30,6 +30,8 @@ pub enum Command {
     StartStream,
     StopStream,
     SetAudio(Track, AudioTrack),
+    /// Met à jour `State::mics` et `State::sound_apps`. À envoyer en ouvrant leurs listes.
+    ListSound,
     DismissAlert,
     /// Essaie tous les encodeurs (environ 40 s). Le compte rendu arrive ligne par ligne dans `State::check`.
     Check,
@@ -94,6 +96,12 @@ pub struct Settings {
     /// De 24 à 240.
     pub fps: u32,
     pub audio: [AudioTrack; 3],
+    /// `Device::id` du micro. `None`, ou micro débranché : celui choisi dans les réglages du système.
+    pub mic: Option<String>,
+    /// Retire le bruit de fond du micro (ventilateur, clavier).
+    pub mic_denoise: bool,
+    /// Programme mis sur la piste voix, parmi `State::sound_apps`. `None` : reconnu tout seul (Discord, TeamSpeak, Mumble...).
+    pub voice_app: Option<String>,
     /// Écrit aussi chaque piste à part, pour le montage. La première piste est toujours le mélange.
     pub separate_tracks: bool,
     /// De 15 à 300.
@@ -116,6 +124,9 @@ impl Default for Settings {
             max_height: None,
             fps: 60,
             audio: [AudioTrack { enabled: true, volume: 1.0 }; 3],
+            mic: None,
+            mic_denoise: false,
+            voice_app: None,
             separate_tracks: true,
             clip_seconds: 30,
             folder: None,
@@ -146,6 +157,9 @@ pub struct State {
     pub stream: Option<Stream>,
     /// Niveau de chaque piste, de 0 à 1. À zéro quand rien ne tourne.
     pub levels: [f32; 3],
+    pub mics: Vec<Device>,
+    /// Programmes qui jouent du son en ce moment, en minuscules.
+    pub sound_apps: Vec<String>,
     /// Raccourci de clip attribué par le bureau, par exemple « Alt+F10 ».
     pub clip_shortcut: Option<String>,
     /// Octets libres sur le disque des vidéos.
@@ -174,6 +188,12 @@ pub struct Source {
     pub direct: Option<bool>,
     /// Image fixe pour l'interface, prise au début de la capture.
     pub thumbnail: Option<Arc<Thumbnail>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

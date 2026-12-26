@@ -77,6 +77,11 @@ fn apply(s: &mut State, c: Command) {
         }
         Command::StopStream => s.stream = None,
         Command::SetAudio(t, a) => s.settings.audio[t as usize] = a,
+        Command::ListSound => {
+            let mic = |id: &str, name: &str| Device { id: id.into(), name: name.into() };
+            s.mics = vec![mic("usb", "Micro USB"), mic("casque", "Micro du casque")];
+            s.sound_apps = vec!["discord".into(), "firefox".into(), "xonotic".into()];
+        }
         Command::DismissAlert => s.alert = None,
         Command::Check => s.check = Some(Check { running: false, lines: vec!["6 essais réussis sur 6".into()] }),
         Command::Choose(_) => s.choices = None,

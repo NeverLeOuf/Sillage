@@ -3,7 +3,7 @@
 //! Une seule capture tourne, tant qu'une sortie en a besoin (enregistrement, clips ou stream).
 
 use super::api::*;
-use super::audio::{Block, Mixer, Tracks};
+use super::audio::{Block, Listen, Mixer, Sink, Tracks};
 use super::live::Live;
 use super::check;
 use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
@@ -33,6 +33,7 @@ pub enum Msg {
     /// Ordre venu d'un autre lancement de Sillage.
     Remote(String),
     Checked(SavedSource, Res<()>),
+    Sounds(Vec<Device>, Vec<String>),
     /// Une nouvelle image d'aperçu est prête : il suffit de prévenir l'interface.
     Preview,
 }
@@ -101,7 +102,9 @@ struct Session {
     mixer: Arc<Mutex<Mixer>>,
     stop: Arc<AtomicBool>,
     mix: Option<std::thread::JoinHandle<()>>,
-    _sound: sound::Sound,
+    sink: Sink,
+    /// Toujours présent, sauf pendant un changement de micro.
+    sound: Option<sound::Sound>,
 }
 
 impl Drop for Session {
@@ -194,6 +197,16 @@ fn save(name: &str, v: &impl Serialize) -> Res<()> {
     write().map_err(|e| format!("réglages non enregistrés : {e}"))
 }
 
+fn listen(s: &Settings) -> Listen {
+    Listen { mic: s.mic.clone(), voice: s.voice_app.clone() }
+}
+
+fn hear(what: Listen, sink: Sink, tx: mpsc::Sender<Msg>) -> sound::Sound {
+    sound::Sound::start(what, sink, move |e| {
+        let _ = tx.send(Msg::SoundLost(e));
+    })
+}
+
 fn rate(s: &Settings) -> Rate {
     match s.quality {
         Quality::Low => Rate::Quality(30),
@@ -262,6 +275,10 @@ impl Core {
                 }
             }
             Msg::Preview => Ok(()),
+            Msg::Sounds(mics, apps) => {
+                self.edit(|s| (s.mics, s.sound_apps) = (mics, apps));
+                Ok(())
+            }
             Msg::Checked(saved, r) => {
                 self.edit(|s| {
                     s.busy = false;
@@ -310,8 +327,18 @@ impl Core {
                 n.stream_kbps = n.stream_kbps.clamp(500, 50_000);
                 let old = self.settings();
                 self.edit(|s| s.settings = n.clone());
-                if let Some(s) = &self.session {
-                    s.mixer.lock().unwrap().tracks = n.audio;
+                let tx = self.tx.clone();
+                if let Some(s) = &mut self.session {
+                    {
+                        let mut m = s.mixer.lock().unwrap();
+                        m.tracks = n.audio;
+                        m.denoise(n.mic_denoise);
+                    }
+                    if listen(&old) != listen(&n) {
+                        // L'ancienne écoute se ferme d'abord : elle ne doit pas doubler la nouvelle.
+                        s.sound = None;
+                        s.sound = Some(hear(listen(&n), s.sink.clone(), tx));
+                    }
                 }
                 if old.clip_seconds != n.clip_seconds {
                     if let Some(r) = &mut self.hub.lock().unwrap().replay {
@@ -340,6 +367,14 @@ impl Core {
                 let mut n = self.settings();
                 n.audio[t as usize] = a;
                 self.command(Command::SetSettings(n))
+            }
+            Command::ListSound => {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let (mics, apps) = sound::list();
+                    let _ = tx.send(Msg::Sounds(mics, apps));
+                });
+                Ok(())
             }
             Command::StartRecording => self.start_recording().inspect_err(|_| self.release()),
             Command::StopRecording => self.stop_recording(),
@@ -504,13 +539,10 @@ impl Core {
         let mut tracks = Tracks::new(&set.audio, set.separate_tracks)?;
         let format = Format { codec: set.codec, width: i.width, height: i.height, fps: set.fps, audio: tracks.describe() };
         let mixer = Arc::new(Mutex::new(Mixer::new(sound::now(), set.audio)));
-        let (m, tx) = (mixer.clone(), self.tx.clone());
-        let sound = sound::Sound::start(
-            Arc::new(move |t, at, pcm: &[f32]| m.lock().unwrap().push(t, at, pcm)),
-            move |e| {
-                let _ = tx.send(Msg::SoundLost(e));
-            },
-        );
+        mixer.lock().unwrap().denoise(set.mic_denoise);
+        let m = mixer.clone();
+        let sink: Sink = Arc::new(move |t, at, pcm: &[f32]| m.lock().unwrap().push(t, at, pcm));
+        let sound = Some(hear(listen(&set), sink.clone(), self.tx.clone()));
         let stop = Arc::new(AtomicBool::new(false));
         let (m, s, hub) = (mixer.clone(), stop.clone(), self.hub.clone());
         let mix = std::thread::Builder::new().name("mélange".into()).spawn(move || {
@@ -526,7 +558,7 @@ impl Core {
                 }
             }
         });
-        Ok(Session { capture, local: None, live: None, preview: None, format, mixer, stop, mix: mix.ok(), _sound: sound })
+        Ok(Session { capture, local: None, live: None, preview: None, format, mixer, stop, mix: mix.ok(), sink, sound })
     }
 
     /// Ajoute l'encodeur commun à l'enregistrement et aux clips.

@@ -3,16 +3,17 @@
 //! mêlée au jeu. Rien n'est modifié dans les réglages de son.
 
 use super::{Ctx, Res};
-use crate::engine::api::Track;
-use crate::engine::audio::Sink;
+use crate::engine::api::{Device, Track};
+use crate::engine::audio::{Listen, Sink};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::{implement, Interface, Ref, HRESULT};
+use windows::core::{implement, Interface, Ref, HRESULT, HSTRING};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::CreateEventW;
@@ -45,10 +46,10 @@ pub struct Sound {
 
 impl Sound {
     /// `failed` est appelé si le son du PC ne peut pas être écouté.
-    pub fn start(sink: Sink, failed: impl Fn(String) + Send + 'static) -> Sound {
+    pub fn start(what: Listen, sink: Sink, failed: impl Fn(String) + Send + 'static) -> Sound {
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
-        let thread = std::thread::Builder::new().name("son".into()).spawn(move || run(sink, &s, failed)).ok();
+        let thread = std::thread::Builder::new().name("son".into()).spawn(move || run(what, sink, &s, failed)).ok();
         Sound { stop, thread }
     }
 }
@@ -62,7 +63,43 @@ impl Drop for Sound {
     }
 }
 
-fn run(sink: Sink, stop: &AtomicBool, failed: impl Fn(String)) {
+/// Les micros, puis les programmes qui ont ouvert la sortie son.
+pub fn list() -> (Vec<Device>, Vec<String>) {
+    super::com();
+    unsafe { (mics().unwrap_or_default(), apps().unwrap_or_default()) }
+}
+
+unsafe fn mics() -> windows::core::Result<Vec<Device>> {
+    let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let list = all.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+    let mut out = vec![];
+    for i in 0..list.GetCount()? {
+        let d = list.Item(i)?;
+        let raw = d.GetId()?;
+        let id = raw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(raw.0 as _));
+        let name = d.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&PKEY_Device_FriendlyName)).map(|v| v.to_string());
+        out.push(Device { name: name.unwrap_or_else(|_| format!("Micro {}", i + 1)), id });
+    }
+    Ok(out)
+}
+
+unsafe fn apps() -> windows::core::Result<Vec<String>> {
+    let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let manager: IAudioSessionManager2 = all.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)?;
+    let sessions = manager.GetSessionEnumerator()?;
+    let mut pids = vec![];
+    for i in 0..sessions.GetCount()? {
+        pids.push(sessions.GetSession(i)?.cast::<IAudioSessionControl2>()?.GetProcessId()?);
+    }
+    let me = std::process::id();
+    let mut out: Vec<String> = processes().into_iter().filter(|p| p.0 != 0 && p.0 != me && pids.contains(&p.0)).map(|p| p.2).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+fn run(what: Listen, sink: Sink, stop: &AtomicBool, failed: impl Fn(String)) {
     super::com();
     let mut ears: [Option<Ear>; 3] = Default::default();
     // `None` : pas encore regardé. `Some(0)` : aucune application vocale.
@@ -72,7 +109,7 @@ fn run(sink: Sink, stop: &AtomicBool, failed: impl Fn(String)) {
     while !stop.load(Relaxed) {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_secs(2);
-            let found = voice_process();
+            let found = voice_process(what.voice.as_deref());
             if voice != Some(found) {
                 voice = Some(found);
                 (ears[Track::Game as usize], ears[Track::Voice as usize]) = (None, None);
@@ -82,7 +119,7 @@ fn run(sink: Sink, stop: &AtomicBool, failed: impl Fn(String)) {
                 if ear.is_some() || (t == Track::Voice && found == 0) {
                     continue;
                 }
-                match unsafe { Ear::open(t, found) } {
+                match unsafe { Ear::open(t, found, what.mic.as_deref()) } {
                     Ok(e) => *ear = Some(e),
                     // Un PC sans micro est normal ; un PC muet mérite d'être signalé.
                     Err(e) if t == Track::Game && !told => {
@@ -121,21 +158,27 @@ impl Drop for Ear {
 }
 
 impl Ear {
-    unsafe fn open(track: Track, voice: u32) -> Res<Ear> {
+    unsafe fn open(track: Track, voice: u32, mic: Option<&str>) -> Res<Ear> {
         match track {
-            Track::Mic => Ear::device(eCapture),
+            Track::Mic => Ear::device(eCapture, mic),
             Track::Voice => Ear::process(voice, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
             // Sans application vocale, on écarte au moins nos propres bips.
             Track::Game => {
                 let but = if voice == 0 { std::process::id() } else { voice };
-                Ear::process(but, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE).or_else(|_| Ear::device(eRender))
+                Ear::process(but, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE).or_else(|_| Ear::device(eRender, None))
             }
         }
     }
 
-    unsafe fn device(flow: EDataFlow) -> Res<Ear> {
+    unsafe fn device(flow: EDataFlow, id: Option<&str>) -> Res<Ear> {
         let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ctx("périphériques son")?;
-        let d = all.GetDefaultAudioEndpoint(flow, eConsole).ctx("aucun périphérique son")?;
+        let usual = || all.GetDefaultAudioEndpoint(flow, eConsole);
+        let d = match id.and_then(|i| all.GetDevice(&HSTRING::from(i)).ok()) {
+            // Débranché, il existe encore mais ne s'ouvre pas.
+            Some(d) if d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE) => Ok(d),
+            _ => usual(),
+        }
+        .ctx("aucun périphérique son")?;
         let client: IAudioClient = d.Activate(CLSCTX_ALL, None).ctx("périphérique son")?;
         let loopback = if flow == eRender { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
         Ear::start(client, loopback, None)
@@ -236,23 +279,27 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
     }
 }
 
-/// Numéro du premier processus de l'application vocale, ou 0.
-fn voice_process() -> u32 {
-    let mut found: Vec<(u32, u32, String)> = vec![];
+/// Numéro, numéro du parent et nom en minuscules de chaque programme ouvert.
+fn processes() -> Vec<(u32, u32, String)> {
+    let mut all = vec![];
     unsafe {
-        let Ok(list) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
+        let Ok(list) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return all };
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(list, &mut e).is_ok();
         while more {
             let end = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(0);
-            let name = String::from_utf16_lossy(&e.szExeFile[..end]).to_lowercase();
-            if VOICE.contains(&name.as_str()) {
-                found.push((e.th32ProcessID, e.th32ParentProcessID, name));
-            }
+            all.push((e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..end]).to_lowercase()));
             more = Process32NextW(list, &mut e).is_ok();
         }
         let _ = CloseHandle(list);
     }
+    all
+}
+
+/// Numéro du premier processus de l'application vocale, ou 0.
+fn voice_process(chosen: Option<&str>) -> u32 {
+    let mut found = processes();
+    found.retain(|p| chosen.map_or_else(|| VOICE.contains(&p.2.as_str()), |c| c == p.2));
     // Discord lance plusieurs processus : on prend celui dont descendent les autres.
     found.iter().find(|p| !found.iter().any(|q| q.0 == p.1 && q.2 == p.2)).map_or(0, |p| p.0)
 }

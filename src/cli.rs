@@ -40,6 +40,7 @@ fn sound_test() {
     let peaks = std::sync::Arc::new(std::sync::Mutex::new([(0f32, 0usize); 3]));
     let p = peaks.clone();
     let s = sound::Sound::start(
+        Default::default(),
         std::sync::Arc::new(move |t, _, pcm: &[f32]| {
             let mut p = p.lock().unwrap();
             let e = &mut p[t as usize];
@@ -81,6 +82,7 @@ fn engine_script(words: impl Iterator<Item = String>) {
             "clip-court" => Command::SaveClip(Some(2)),
             "apercu" => Command::SetPreview(true),
             "sans-apercu" => Command::SetPreview(false),
+            "sons" => Command::ListSound,
             "test" => Command::Check,
             "stream" => Command::StartStream,
             "fin-stream" => Command::StopStream,
@@ -96,7 +98,7 @@ fn engine_script(words: impl Iterator<Item = String>) {
                 if let Ok(s) = w.parse::<f64>() {
                     std::thread::sleep(Duration::from_secs_f64(s));
                     let s = e.state();
-                    println!("aperçu {:?}", e.preview());
+                    println!("aperçu {:?}, micros {:?}, programmes {:?}", e.preview(), s.mics, s.sound_apps);
                     println!("{:?}\n  {:?}\n  {:?}\n  {:?}\n  niveaux {:.2?}, alerte {:?}", s.source, s.recording, s.replay, s.stream, s.levels, s.alert);
                     continue;
                 }
@@ -104,6 +106,9 @@ fn engine_script(words: impl Iterator<Item = String>) {
                     Some(("codec", v)) => set.codec = Codec::parse(v).unwrap_or(set.codec),
                     Some(("debit", v)) => (set.quality, set.record_kbps) = (Quality::Custom, v.parse().unwrap_or(set.record_kbps)),
                     Some(("hauteur", v)) => set.max_height = v.parse().ok(),
+                    Some(("micro", v)) => set.mic = Some(v.into()),
+                    Some(("voix", v)) => set.voice_app = Some(v.into()),
+                    Some(("bruit", v)) => set.mic_denoise = v == "oui",
                     Some(("fps", v)) => set.fps = v.parse().unwrap_or(set.fps),
                     Some(("url", v)) => (set.service, set.stream_url) = (Service::Custom, v.into()),
                     Some(("cle", v)) => set.stream_key = v.into(),

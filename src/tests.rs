@@ -213,6 +213,7 @@ fn windows_pc() {
     for k in [SourceKind::Screen, SourceKind::Window] {
         println!("{k:?} : {:?}", choices(k));
     }
+    println!("sons : {:?}", sound::list());
     let r = choose(SourceKind::Screen);
     println!("écran : {r:?}");
     let list = choices(SourceKind::Window).unwrap();
@@ -225,7 +226,7 @@ fn windows_pc() {
     println!("capture : {:?}", c.map(|c| c.info.clone()));
     let heard: Arc<Mutex<[usize; 3]>> = Arc::default();
     let h = heard.clone();
-    let s = sound::Sound::start(Arc::new(move |t, _, pcm: &[f32]| h.lock().unwrap()[t as usize] += pcm.len() / 2), |e| println!("son : {e}"));
+    let s = sound::Sound::start(Default::default(), Arc::new(move |t, _, pcm: &[f32]| h.lock().unwrap()[t as usize] += pcm.len() / 2), |e| println!("son : {e}"));
     std::thread::sleep(Duration::from_secs(3));
     drop(s);
     println!("échantillons reçus en 3 s (jeu, micro, voix) : {:?}", heard.lock().unwrap());
@@ -242,4 +243,48 @@ fn windows_pc() {
     clip_shortcut(move |k| tx.send(k).unwrap(), || {});
     println!("raccourci : {:?}", rx.recv_timeout(Duration::from_secs(2)));
     let _ = pad.kill();
+}
+
+/// Le filtre du micro retire le souffle, garde la voix, et ne la décale pas.
+#[test]
+fn denoise() {
+    use crate::engine::{api::*, audio::*};
+    let on = [AudioTrack { enabled: true, volume: 1.0 }; 3];
+    // Fausse voix : fondamentale qui glisse, harmoniques, syllabes, avec des silences d'une seconde.
+    let mut phase = 0f32;
+    let voice: Vec<f32> = (0..48_000 * 8)
+        .map(|i| {
+            let t = i as f32 / 48_000.0;
+            phase += (130.0 + 30.0 * (t * 5.0).sin()) / 48_000.0;
+            let sum: f32 = (1..20).map(|h| (phase * h as f32 * std::f32::consts::TAU).sin() / h as f32).sum();
+            if t as u32 % 2 == 1 { sum * 0.15 * (t * 12.0).sin().abs() } else { 0.0 }
+        })
+        .collect();
+    let mut seed = 1u32;
+    let noisy: Vec<f32> = voice
+        .iter()
+        .map(|v| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            v + ((seed >> 16) as f32 / 65536.0 - 0.5) * 0.02
+        })
+        .collect();
+    let mut m = Mixer::new(0, on);
+    m.denoise(true);
+    let mut out = vec![];
+    for (i, part) in noisy.chunks(480).enumerate() {
+        let at = i as i64 * 10_000_000;
+        m.push(Track::Mic, at, &part.iter().flat_map(|v| [*v, *v]).collect::<Vec<_>>());
+        while let Some((_, b)) = m.pull(at) {
+            out.extend(b[2].iter().map(|s| s[0]));
+        }
+    }
+    let power = |d: &[f32]| d.iter().map(|v| v * v).sum::<f32>() / d.len() as f32;
+    let quiet = 48_000 * 4 + 10_000..48_000 * 5 - 5_000;
+    let loud = 48_000 * 5 + 5_000..48_000 * 6 - 5_000;
+    let less = 10.0 * (power(&noisy[quiet.clone()]) / power(&out[quiet]).max(1e-12)).log10();
+    let kept = power(&out[loud.clone()]) / power(&voice[loud.clone()]);
+    let score = |lag: i64| loud.clone().map(|i| voice[i] * out[(i as i64 + lag) as usize]).sum::<f32>();
+    let lag = (-1500..1500).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap();
+    println!("souffle : -{less:.0} dB, voix gardée : {:.0} %, décalage : {lag} échantillons", kept * 100.0);
+    assert!(less > 15.0 && kept > 0.5 && lag.abs() < 100);
 }

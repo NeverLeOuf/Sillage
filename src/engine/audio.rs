@@ -5,6 +5,7 @@
 
 use super::api::{AudioTrack, Track};
 use super::platform::aac::Aac;
+use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -17,6 +18,45 @@ pub const BLOCK: usize = 1024;
 const LATENCY: i64 = RATE * 120 / 1000;
 /// Écart au-delà duquel une source est recalée au lieu d'être supposée continue.
 const SLIP: i64 = RATE * 30 / 1000;
+
+/// Ce qu'il faut écouter. Mêmes sens que dans les réglages.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listen {
+    pub mic: Option<String>,
+    pub voice: Option<String>,
+}
+
+const FRAME: usize = DenoiseState::FRAME_SIZE;
+
+/// Réduction du bruit du micro (RNNoise). Rend le son avec [`Denoiser::DELAY`] échantillons de retard.
+struct Denoiser {
+    state: Box<DenoiseState<'static>>,
+    input: Vec<f32>,
+    output: VecDeque<f32>,
+}
+
+impl Denoiser {
+    /// Une trame pour le calcul, une autre parce que nos blocs ne sont pas des multiples de 480.
+    const DELAY: i64 = 2 * FRAME as i64;
+
+    fn new() -> Denoiser {
+        Denoiser { state: DenoiseState::new(), input: Vec::with_capacity(2 * BLOCK), output: vec![0.0; FRAME].into() }
+    }
+
+    fn run(&mut self, block: &mut [[f32; 2]; BLOCK]) {
+        // RNNoise travaille en mono, avec des valeurs à l'échelle des entiers 16 bits.
+        self.input.extend(block.iter().map(|s| (s[0] + s[1]) * 0.5 * 32768.0));
+        let mut clean = [0.0; FRAME];
+        while self.input.len() >= FRAME {
+            self.state.process_frame(&mut clean, &self.input[..FRAME]);
+            self.input.drain(..FRAME);
+            self.output.extend(clean.iter().map(|v| v / 32768.0));
+        }
+        for s in block {
+            *s = [self.output.pop_front().unwrap_or(0.0); 2];
+        }
+    }
+}
 
 /// Un bloc AAC prêt à être écrit.
 #[derive(Clone)]
@@ -79,12 +119,19 @@ pub struct Mixer {
     rings: [Ring; 3],
     pub tracks: [AudioTrack; 3],
     pub levels: [f32; 3],
+    denoiser: Option<Denoiser>,
 }
 
 impl Mixer {
     /// `now` : horloge monotone, en nanosecondes.
     pub fn new(now: i64, tracks: [AudioTrack; 3]) -> Mixer {
-        Mixer { origin: now, next: 0, rings: Default::default(), tracks, levels: [0.0; 3] }
+        Mixer { origin: now, next: 0, rings: Default::default(), tracks, levels: [0.0; 3], denoiser: None }
+    }
+
+    pub fn denoise(&mut self, on: bool) {
+        if on != self.denoiser.is_some() {
+            self.denoiser = on.then(Denoiser::new);
+        }
     }
 
     fn index(&self, ns: i64) -> i64 {
@@ -106,7 +153,14 @@ impl Mixer {
         let mut out = [[[0.0; 2]; BLOCK]; 4];
         for i in 0..3 {
             let t = self.tracks[i];
-            self.rings[i].read(self.next, &mut out[i + 1]);
+            match self.denoiser.as_mut().filter(|_| i == Track::Mic as usize) {
+                // Lu en avance d'autant que le filtre retarde : la voix reste calée sur l'image.
+                Some(d) => {
+                    self.rings[i].read(self.next + Denoiser::DELAY, &mut out[i + 1]);
+                    d.run(&mut out[i + 1]);
+                }
+                None => self.rings[i].read(self.next, &mut out[i + 1]),
+            }
             let gain = if t.enabled { t.volume } else { 0.0 };
             let mut peak = 0f32;
             for k in 0..BLOCK {
