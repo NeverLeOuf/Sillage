@@ -146,7 +146,7 @@ impl Shared {
         for (new, old, text) in [(new.clip, old.clip, "Clip gardé"), (new.recording, old.recording, "Vidéo enregistrée")] {
             if let Some(p) = new.filter(|p| Some(p) != old.as_ref()) {
                 *self.news.lock().unwrap() = Some((Instant::now(), text, p.clone()));
-                let image = engine.preview().or_else(|| s.source.as_ref().and_then(|s| s.thumbnail.clone()));
+                let image = engine.last_image();
                 if let Some(i) = image {
                     thumbs::save(&p, &i);
                 }
