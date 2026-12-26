@@ -55,7 +55,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
             on_change();
         }
     });
-    Engine { tx, state, preview, thread: Default::default() }
+    Engine { tx, state, preview, last_image: Arc::new(Mutex::new(Some(Arc::new(picture(30))))), thread: Default::default() }
 }
 
 fn apply(s: &mut State, c: Command) {

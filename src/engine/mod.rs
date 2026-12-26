@@ -28,6 +28,7 @@ pub struct Engine {
     tx: mpsc::Sender<Msg>,
     state: Arc<Mutex<State>>,
     preview: Arc<Mutex<Option<Arc<Thumbnail>>>>,
+    last_image: Arc<Mutex<Option<Arc<Thumbnail>>>>,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -54,6 +55,12 @@ impl Engine {
     /// chaque nouvelle image ; `Arc::ptr_eq` dit si elle a changé.
     pub fn preview(&self) -> Option<Arc<Thumbnail>> {
         self.preview.lock().unwrap().clone()
+    }
+
+    /// Petite image prise à la fin du dernier enregistrement ou du dernier clip, même sans aperçu. Elle est
+    /// prête quand `State::last_recording` ou `State::last_clip` change.
+    pub fn last_image(&self) -> Option<Arc<Thumbnail>> {
+        self.last_image.lock().unwrap().clone()
     }
 
     /// À appeler avant de quitter le programme : attend que les vidéos soient terminées.

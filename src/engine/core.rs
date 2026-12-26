@@ -191,6 +191,7 @@ struct Core {
     /// L'interface veut l'aperçu.
     watch: bool,
     preview: Arc<Mutex<Option<Arc<Thumbnail>>>>,
+    last_image: Arc<Mutex<Option<Arc<Thumbnail>>>>,
     keys: platform::Shortcuts,
     /// La touche « parler » est enfoncée.
     talking: bool,
@@ -221,9 +222,10 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
         let _ = a.send(Msg::Remote(w.into()));
     });
     let preview: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
-    let engine = Engine { tx: tx.clone(), state: state.clone(), preview: preview.clone(), thread: Default::default() };
+    let last_image: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
+    let engine = Engine { tx: tx.clone(), state: state.clone(), preview: preview.clone(), last_image: last_image.clone(), thread: Default::default() };
     let thread = std::thread::Builder::new().name("moteur".into()).spawn(move || {
-        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source, watch: false, preview, keys, talking: false, testing: false, usage: None };
+        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source, watch: false, preview, last_image, keys, talking: false, testing: false, usage: None };
         let mut next = Instant::now();
         loop {
             let wait = if c.session.is_some() { Duration::from_millis(100) } else { Duration::from_secs(5) };
@@ -666,19 +668,33 @@ impl Core {
         };
     }
 
+    /// Une seule image de la capture en cours, de la taille demandée.
+    fn grab(&self, size: impl FnOnce(u32, u32) -> (u32, u32)) -> Option<Thumbnail> {
+        let s = self.session.as_ref()?;
+        let (send, one) = mpsc::sync_channel(1);
+        let b = s.capture.add_preview(size(s.capture.info.width, s.capture.info.height), move |t| {
+            let _ = send.try_send(t);
+        });
+        let b = b.ok()?;
+        let image = one.recv_timeout(Duration::from_secs(1));
+        s.capture.remove(b);
+        image.ok()
+    }
+
+    /// Garde une petite image pour la vidéo qui se termine.
+    fn remember_image(&self) {
+        let shown = self.preview.lock().unwrap().clone();
+        let image = shown.or_else(|| self.grab(preview_size).map(Arc::new));
+        *self.last_image.lock().unwrap() = image;
+    }
+
     fn screenshot(&mut self) -> Res<()> {
         let path = self.file("Capture", "png")?;
         let tx = self.tx.clone();
-        let s = self.session()?;
-        let (send, one) = mpsc::sync_channel(1);
-        let size = (s.capture.info.width, s.capture.info.height);
-        let b = s.capture.add_preview(size, move |t| {
-            let _ = send.try_send(t);
-        })?;
-        let image = one.recv_timeout(Duration::from_secs(2));
-        s.capture.remove(b);
+        self.session()?;
+        let image = self.grab(|w, h| (w, h));
         self.release();
-        let image = image.map_err(|_| "aucune image reçue pour la capture d'écran")?;
+        let image = image.ok_or("aucune image reçue pour la capture d'écran")?;
         // La compression prend un moment : le moteur n'attend pas.
         std::thread::spawn(move || {
             let r = write_png(&path, &image).map(|_| path);
@@ -906,7 +922,9 @@ impl Core {
         self.hub.lock().unwrap().end = Some(sound::now());
         self.edit(|s| s.recording = None);
         if self.session.is_some() && self.hub.lock().unwrap().file.is_some() {
-            std::thread::sleep(LATE_SOUND);
+            let end = Instant::now() + LATE_SOUND;
+            self.remember_image();
+            std::thread::sleep(end.saturating_duration_since(Instant::now()));
         }
         let file = self.hub.lock().unwrap().file.take();
         let r = file.map(FileOutput::finish);
@@ -920,12 +938,16 @@ impl Core {
     }
 
     fn save_clip(&mut self, seconds: Option<u32>) -> Res<()> {
+        let pressed = sound::now();
         let ready = self.hub.lock().unwrap().replay.is_some();
+        if ready {
+            self.remember_image();
+        }
         let Some(s) = self.session.as_ref().filter(|_| ready) else {
             return Err("activez d'abord les clips".into());
         };
         let (format, path, tx) = (s.format.clone(), self.file("Clip", "mp4")?, self.tx.clone());
-        let (hub, end) = (self.hub.clone(), sound::now());
+        let (hub, end) = (self.hub.clone(), pressed);
         std::thread::spawn(move || {
             std::thread::sleep(LATE_SOUND);
             let mut packets = hub.lock().unwrap().replay.as_ref().map(ReplayBuffer::snapshot).unwrap_or_default();
