@@ -2,7 +2,7 @@
 
 Enregistrer, garder un clip et streamer ses jeux, sous Linux et Windows, en coûtant le moins de FPS possible.
 
-> **Version d'essai, pour cartes AMD.** Sillage n'a pas encore été confirmé sur une vraie carte dans cette version : il a été essayé sur des PC simulés. Vos retours comptent, voir [Signaler un problème](#signaler-un-problème).
+> **Version d'essai, pour cartes AMD** (Intel sous Linux à titre expérimental)**.** Sillage n'a pas encore été confirmé sur une vraie carte dans cette version : il a été essayé sur des PC simulés. Vos retours comptent, voir [Signaler un problème](#signaler-un-problème).
 
 ## Ce qu'il fait
 
@@ -12,7 +12,8 @@ Enregistrer, garder un clip et streamer ses jeux, sous Linux et Windows, en coû
 - **Direct** vers Twitch, YouTube, Kick ou une adresse RTMP. Un essai Twitch vérifie la connexion sans passer en direct.
 - **Son** : jeu, micro et Discord réglables et enregistrés sur des pistes séparées, réduction du bruit, appuyer pour parler.
 - **Scènes** : caméra, image et texte par-dessus le jeu.
-- **Vidéos** : coupe sans perte de qualité, limite de place facultative.
+- **Vidéos** : lecteur intégré, coupe sans perte de qualité, version de moins de 10 Mo pour Discord, limite de place facultative.
+- **Modes** Compétitif, Équilibré et Qualité, réglés d'après la carte et l'écran. Le stream a ses propres réglages et n'arrête jamais l'enregistrement s'il tombe.
 
 Rien n'est injecté dans le jeu. Pas d'overlay, de compte ni de publicité.
 
@@ -52,11 +53,14 @@ Lancez le test du PC dans les réglages, puis copiez son résultat dans une [iss
 | `src/ui/` | La fenêtre (egui) |
 | `src/engine/api.rs` | Le contrat entre la fenêtre et le moteur |
 | `src/engine/` | Moteur commun : enregistrement, clips, direct, mélange du son, scènes |
+| `src/engine/core.rs` | Reçoit les ordres et tient l'état. Tout ce qui peut attendre passe dans un autre fil |
+| `src/engine/play.rs`, `src/engine/share_video.rs` | Lecteur, version légère |
 | `src/engine/linux/` | Portail du bureau, PipeWire, GStreamer et VA-API |
 | `src/engine/windows/` | Windows Graphics Capture, AMD AMF, WASAPI, Direct2D |
 | `src/mp4.rs`, `src/cut.rs`, `src/bits.rs` | Écriture et coupe des MP4, lecture des flux vidéo |
 
 ```sh
+cargo clippy --all-targets -- -D warnings
 tests/flux.sh && cargo test                                          # demande ffmpeg
 dbus-run-session tests/moteur.sh tests/fenetre.sh        # vraie fenêtre sur un PC simulé
 ./release.sh sortie                                                  # AppImage et programme Windows
