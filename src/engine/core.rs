@@ -283,6 +283,11 @@ pub fn video_stamp(name: &str) -> Option<&str> {
     (shape && (rest.is_empty() || copy)).then_some(stamp)
 }
 
+/// Mémoire laissée aux derniers instants : un huitième de celle du PC, 4 Go au plus.
+fn replay_memory() -> u64 {
+    (platform::disk::memory() / 8).clamp(256 << 20, 4 << 30)
+}
+
 fn listen(s: &Settings) -> Listen {
     Listen { mic: s.mic.clone(), voice: s.voice_app.clone() }
 }
@@ -547,7 +552,7 @@ impl Core {
                 }
                 self.local().inspect_err(|_| self.release())?;
                 let seconds = self.settings().clip_seconds;
-                self.hub.lock().unwrap().replay = Some(ReplayBuffer::new(seconds));
+                self.hub.lock().unwrap().replay = Some(ReplayBuffer::new(seconds, replay_memory()));
                 self.edit(|s| s.replay = Some(Replay::default()));
                 self.key();
                 Ok(())
@@ -954,6 +959,7 @@ impl Core {
         let (format, path, tx) = (s.format.clone(), self.file("Clip", "mp4")?, self.tx.clone());
         let (hub, end) = (self.hub.clone(), pressed);
         std::thread::spawn(move || {
+            platform::disk::after_the_game(true);
             std::thread::sleep(LATE_SOUND);
             let mut packets = hub.lock().unwrap().replay.as_ref().map(ReplayBuffer::snapshot).unwrap_or_default();
             packets.retain(|p| !matches!(p, Packet::Video(v) if v.pts > end));

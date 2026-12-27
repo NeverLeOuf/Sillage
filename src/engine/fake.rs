@@ -12,7 +12,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let gpu = Gpu { name: "AMD Radeon RX 7900 XTX".into(), codecs: Codec::ALL.into(), problem: None };
     let first = State { keys: Settings::default().keys, free_disk: Some(412_000_000_000), gpu: Some(gpu), voice_found: Some("discord".into()), ..Default::default() };
     let state = Arc::new(Mutex::new(first));
-    plan(&mut state.lock().unwrap(), None);
+    plan(&mut state.lock().unwrap());
     let shared = state.clone();
     let preview: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
     let (images, mut n) = (preview.clone(), 0);
@@ -49,8 +49,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
             u.kbps += 700;
             u.running = u.kbps < 42_000;
         }
-        let old = s.settings.clone();
-        plan(&mut s, Some(old));
+        plan(&mut s);
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         for i in 0..3 {
             let wave = (0.5 + 0.35 * (t * (2.0 + i as f64)).sin()) as f32;
@@ -77,8 +76,8 @@ fn apply(s: &mut State, c: Command) {
         }
         Command::SetPreview(on) => s.preview = on.is_some() && s.source.is_some(),
         Command::SetSettings(n) => {
-            let old = std::mem::replace(&mut s.settings, n);
-            plan(s, Some(old));
+            s.settings = n;
+            plan(s);
         }
         Command::TestUpload => s.upload = Some(Upload { running: true, ..Default::default() }),
         Command::StartRecording => {
@@ -130,10 +129,10 @@ fn apply(s: &mut State, c: Command) {
     }
 }
 
-fn plan(s: &mut State, old: Option<Settings>) {
+fn plan(s: &mut State) {
     let upload = s.upload.as_ref().filter(|u| !u.running).map(|u| u.kbps);
     let pc = Pc { codecs: Codec::ALL.into(), height: 1080, upload };
-    modes::apply(old.as_ref(), &mut s.settings, &pc);
+    modes::apply(&mut s.settings, &pc);
     (s.modes, s.stream_plan) = (modes::list(&pc), Some(modes::stream(&s.settings, &pc)));
 }
 

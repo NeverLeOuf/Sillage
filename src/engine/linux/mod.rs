@@ -3,6 +3,7 @@
 pub mod aac;
 pub mod camera;
 pub mod desktop;
+pub mod disk;
 mod portal;
 pub mod remote;
 pub mod sound;

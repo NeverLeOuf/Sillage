@@ -2,14 +2,16 @@
 //! Elles reçoivent des images et des blocs déjà encodés ; rien n'est encodé deux fois.
 
 use super::audio::Block;
+use super::platform::disk;
 use crate::bits::{Codec, Sample};
 use crate::mp4::Mp4Writer;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Image encodée et datée (horloge monotone, en nanosecondes).
 #[derive(Clone)]
@@ -34,9 +36,62 @@ pub struct Format {
     pub audio: Vec<(&'static str, Vec<u8>)>,
 }
 
+/// Fichier écrit par petits morceaux réguliers. Sans cela, le système accumule tout en mémoire puis le vide
+/// d'un coup, et le jeu, qui lit le même disque, s'arrête un instant.
+pub struct Quiet {
+    file: File,
+    pos: u64,
+    /// Début du morceau en cours.
+    from: u64,
+    /// Débit maximal, en octets par seconde.
+    limit: Option<u64>,
+    start: Instant,
+    written: u64,
+}
+
+/// Taille d'un morceau.
+const PIECE: u64 = 1 << 20;
+/// Un clip s'écrit plus lentement que le disque ne le pourrait : 30 secondes en prennent une ou deux.
+const CLIP_SPEED: u64 = 100_000_000;
+
+impl Quiet {
+    fn new(file: File, limit: Option<u64>) -> Quiet {
+        Quiet { file, pos: 0, from: 0, limit, start: Instant::now(), written: 0 }
+    }
+}
+
+impl Write for Quiet {
+    fn write(&mut self, d: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(&d[..d.len().min(PIECE as usize)])?;
+        self.pos += n as u64;
+        self.written += n as u64;
+        if self.pos >= self.from + PIECE {
+            disk::settle(&self.file, self.from, self.pos - self.from);
+            self.from = self.pos;
+        }
+        if let Some(l) = self.limit {
+            let due = Duration::from_secs_f64(self.written as f64 / l as f64);
+            std::thread::sleep(due.saturating_sub(self.start.elapsed()));
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for Quiet {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.pos = self.file.seek(to)?;
+        self.from = self.pos;
+        Ok(self.pos)
+    }
+}
+
 /// Écrit un MP4 à partir de paquets datés.
 pub struct Muxer {
-    out: Mp4Writer<BufWriter<File>>,
+    out: Mp4Writer<BufWriter<Quiet>>,
     fps: i64,
     first: Option<i64>,
     /// Dernière image, gardée jusqu'à la suivante pour connaître sa durée.
@@ -46,8 +101,8 @@ pub struct Muxer {
 }
 
 impl Muxer {
-    pub fn create(path: &Path, f: &Format) -> std::io::Result<Muxer> {
-        let file = BufWriter::with_capacity(1 << 20, File::create(path)?);
+    pub fn create(path: &Path, f: &Format, limit: Option<u64>) -> std::io::Result<Muxer> {
+        let file = BufWriter::with_capacity(1 << 20, Quiet::new(File::create(path)?, limit));
         let mut out = Mp4Writer::new(file, f.codec, f.width, f.height, f.fps);
         for (name, config) in &f.audio {
             out.add_audio(name, config.clone());
@@ -98,8 +153,8 @@ impl Muxer {
         }
     }
 
-    fn put(&mut self, s: &Sample, frames: u32) -> std::io::Result<()> {
-        self.out.push(Sample { data: s.data.clone(), key: s.key, headers: s.headers.clone(), frames })
+    fn put(&mut self, s: &Arc<Sample>, frames: u32) -> std::io::Result<()> {
+        self.out.push_shared(s.clone(), frames)
     }
 
     pub fn bytes(&self) -> u64 {
@@ -114,7 +169,7 @@ impl Muxer {
         }
         self.drain();
         let (n, file) = self.out.finish()?;
-        file.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        file.into_inner().map_err(|e| e.into_error())?.file.sync_all()?;
         Ok(n)
     }
 }
@@ -131,13 +186,14 @@ pub struct FileOutput {
 
 impl FileOutput {
     pub fn start(path: PathBuf, f: &Format) -> Result<FileOutput, String> {
-        let mut m = Muxer::create(&path, f).map_err(|e| format!("impossible d'écrire dans {} : {e}", path.display()))?;
+        let mut m = Muxer::create(&path, f, None).map_err(|e| format!("impossible d'écrire dans {} : {e}", path.display()))?;
         let (tx, rx) = mpsc::channel::<Packet>();
         let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let count = bytes.clone();
         let marks: Arc<Mutex<Vec<f32>>> = Arc::default();
         let list = marks.clone();
         let thread = std::thread::spawn(move || {
+            disk::after_the_game(false);
             for p in rx {
                 m.write(&p).map_err(|e| e.to_string())?;
                 count.store(m.bytes(), std::sync::atomic::Ordering::Relaxed);
@@ -179,6 +235,8 @@ pub struct ReplayBuffer {
     packets: VecDeque<Packet>,
     bytes: u64,
     keep: i64,
+    /// Mémoire à ne pas dépasser : le jeu en a plus besoin que nous.
+    max: u64,
 }
 
 fn pts(p: &Packet) -> i64 {
@@ -200,8 +258,8 @@ fn is_key(p: &Packet) -> bool {
 }
 
 impl ReplayBuffer {
-    pub fn new(seconds: u32) -> ReplayBuffer {
-        ReplayBuffer { packets: VecDeque::new(), bytes: 0, keep: seconds as i64 * 1_000_000_000 }
+    pub fn new(seconds: u32, max: u64) -> ReplayBuffer {
+        ReplayBuffer { max, packets: VecDeque::new(), bytes: 0, keep: seconds as i64 * 1_000_000_000 }
     }
 
     pub fn set_seconds(&mut self, seconds: u32) {
@@ -214,10 +272,11 @@ impl ReplayBuffer {
         if !is_key(p) {
             return;
         }
-        // On retire le groupe le plus ancien tant que le suivant suffit à couvrir la durée voulue.
+        // On retire le groupe le plus ancien tant que le suivant suffit à couvrir la durée voulue, ou tant
+        // que la mémoire déborde.
         let newest = pts(p);
         while let Some(next) = self.packets.iter().skip(1).position(is_key).map(|i| i + 1) {
-            if newest - pts(&self.packets[next]) < self.keep {
+            if newest - pts(&self.packets[next]) < self.keep && self.bytes <= self.max {
                 break;
             }
             for old in self.packets.drain(..next) {
@@ -253,7 +312,7 @@ pub fn keep_last(packets: &mut Vec<Packet>, from: i64) {
 /// `marks` : dates des repères ; ceux d'avant le clip sont ignorés.
 pub fn write_clip(path: &Path, f: &Format, packets: &[Packet], marks: &[i64]) -> Result<(), String> {
     let run = || -> std::io::Result<usize> {
-        let mut m = Muxer::create(path, f)?;
+        let mut m = Muxer::create(path, f, Some(CLIP_SPEED))?;
         for p in packets {
             m.write(p)?;
         }

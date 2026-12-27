@@ -154,7 +154,7 @@ pub enum Mode {
     Balanced,
     /// Pour monter et publier ensuite.
     Quality,
-    /// Choisi à la main. Changer un des quatre réglages d'image y fait passer tout seul.
+    /// Choisi à la main : l'interface l'envoie avec les quatre réglages. Dans les autres modes, ils sont ignorés.
     Custom,
 }
 

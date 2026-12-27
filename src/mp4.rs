@@ -3,8 +3,11 @@
 
 use crate::bits::{parse_av1_seq, unescape, Codec, Sample};
 use std::io::{self, Seek, SeekFrom, Write};
+use std::sync::Arc;
 
-const TIMESCALE: u32 = 90_000;
+/// Durée d'une image, dans l'unité de la piste. L'unité vaut `fps` fois cela : la durée tombe toujours juste,
+/// alors qu'une unité fixe (90 000) décalerait le son de trois secondes par heure à 165 images/s.
+const FRAME: u32 = 1000;
 
 struct Entry {
     size: u32,
@@ -38,7 +41,8 @@ pub struct Mp4Writer<W: Write + Seek> {
     placeholder: u64,
     headers: Vec<Vec<u8>>,
     started: bool,
-    pending: Vec<Sample>,
+    /// Images et leur durée. Partagées avec les clips : rien n'est copié.
+    pending: Vec<(Arc<Sample>, u32)>,
     entries: Vec<Entry>,
     seq: u32,
     audio: Vec<Audio>,
@@ -167,10 +171,16 @@ impl<W: Write + Seek> Mp4Writer<W> {
         Ok(())
     }
 
-    pub fn push(&mut self, mut s: Sample) -> io::Result<()> {
+    pub fn push(&mut self, s: Sample) -> io::Result<()> {
+        let frames = s.frames;
+        self.push_shared(Arc::new(s), frames)
+    }
+
+    /// `frames` : durée, en nombre d'images.
+    pub fn push_shared(&mut self, s: Arc<Sample>, frames: u32) -> io::Result<()> {
         if !self.started {
             if self.headers.is_empty() {
-                self.headers = std::mem::take(&mut s.headers);
+                self.headers.clone_from(&s.headers);
             }
             // Une vidéo commence forcément par une image clé et ses en-têtes.
             if !s.key || self.headers.is_empty() {
@@ -187,15 +197,11 @@ impl<W: Write + Seek> Mp4Writer<W> {
         if s.key && !self.pending.is_empty() {
             self.flush()?;
         }
-        self.pending.push(s);
+        self.pending.push((s, frames.max(1)));
         if self.pending.len() as u32 >= self.fps {
             self.flush()?;
         }
         Ok(())
-    }
-
-    fn dur(&self) -> u32 {
-        TIMESCALE / self.fps
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -205,7 +211,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
         self.seq += 1;
         let samples = std::mem::take(&mut self.pending);
         let sounds: Vec<Vec<Vec<u8>>> = self.audio.iter_mut().map(|a| std::mem::take(&mut a.pending)).collect();
-        let video_bytes: usize = samples.iter().map(|s| s.data.len()).sum();
+        let video_bytes: usize = samples.iter().map(|s| s.0.data.len()).sum();
         let traf = |id: u32, dur: u32, first: u64, trun: Vec<u8>| {
             let mut tfdt = be32(&[0x0100_0000]);
             tfdt.extend((first * dur as u64).to_be_bytes());
@@ -216,11 +222,11 @@ impl<W: Write + Seek> Mp4Writer<W> {
             if !samples.is_empty() {
                 // durée, taille et drapeaux par image
                 let mut trun = be32(&[0x0000_0701, samples.len() as u32, data_offset as u32]);
-                for s in &samples {
+                for (s, frames) in &samples {
                     let flags = if s.key { 0x0200_0000 } else { 0x0101_0000 };
-                    trun.extend(be32(&[s.frames.max(1) * self.dur(), s.data.len() as u32, flags]));
+                    trun.extend(be32(&[frames * FRAME, s.data.len() as u32, flags]));
                 }
-                parts.extend(traf(1, self.dur(), total(&self.entries), trun));
+                parts.extend(traf(1, FRAME, total(&self.entries), trun));
             }
             let mut offset = data_offset + video_bytes;
             for (i, blocks) in sounds.iter().enumerate().filter(|(_, b)| !b.is_empty()) {
@@ -236,8 +242,8 @@ impl<W: Write + Seek> Mp4Writer<W> {
         self.put(&head)?;
         self.put(&be32(&[total as u32 + 8]))?;
         self.put(b"mdat")?;
-        for s in &samples {
-            self.entries.push(Entry { size: s.data.len() as u32, offset: self.pos, key: s.key, len: s.frames.max(1) });
+        for (s, frames) in &samples {
+            self.entries.push(Entry { size: s.data.len() as u32, offset: self.pos, key: s.key, len: *frames });
             self.put(&s.data)?;
         }
         for (i, b) in sounds.iter().enumerate().flat_map(|(i, v)| v.iter().map(move |b| (i, b))) {
@@ -312,7 +318,7 @@ impl<W: Write + Seek> Mp4Writer<W> {
     fn moov(&self, fragmented: bool) -> Vec<u8> {
         let full = |kind, version_flags: u32, body: &[u32]| bx(kind, &[&be32(&[version_flags]), &be32(body)]);
         let ms = |e: &[Entry], dur: u32, scale: u32| if fragmented { 0 } else { (total(e) * dur as u64 * 1000 / scale as u64) as u32 };
-        let video_ms = ms(&self.entries, self.dur(), TIMESCALE);
+        let video_ms = ms(&self.entries, FRAME, FRAME * self.fps);
 
         let mut mvhd = vec![0, 0, 1000, video_ms, 0x10000, 0x0100_0000, 0, 0];
         mvhd.extend(MATRIX);
@@ -372,8 +378,8 @@ impl<W: Write + Seek> Mp4Writer<W> {
             };
             bx(b"trak", &[&full(b"tkhd", if enabled { 3 } else { 2 }, &tkhd), &edts, &mdia])
         };
-        let mut traks = trak(1, true, video_ms, self.dur(), TIMESCALE, self.stsd(), &self.entries, None);
-        let mut trex = full(b"trex", 0, &[1, 1, self.dur(), 0, 0]);
+        let mut traks = trak(1, true, video_ms, FRAME, FRAME * self.fps, self.stsd(), &self.entries, None);
+        let mut trex = full(b"trex", 0, &[1, 1, FRAME, 0, 0]);
         for (i, a) in self.audio.iter().enumerate() {
             let id = i as u32 + 2;
             let length = ms(&a.entries, AUDIO_BLOCK, AUDIO_RATE);

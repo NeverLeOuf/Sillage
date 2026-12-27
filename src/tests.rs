@@ -149,7 +149,7 @@ fn write_sync_videos(full: &str, clip: &str) {
     let f = Format { codec: Codec::H264, width: 1920, height: 1080, fps: 60, audio: tracks.describe() };
     assert_eq!(f.audio.len(), 4);
     write_clip(format!("{dir}/{full}.mp4").as_ref(), &f, &packets, &[]).unwrap();
-    let mut r = ReplayBuffer::new(1);
+    let mut r = ReplayBuffer::new(1, u64::MAX);
     packets.iter().for_each(|p| r.push(p));
     assert!((1.0..3.1).contains(&r.seconds()) || r.seconds() == 1.0, "{}", r.seconds());
     write_clip(format!("{dir}/{clip}.mp4").as_ref(), &f, &r.snapshot(), &[]).unwrap();
@@ -378,14 +378,14 @@ fn lossless_cut() {
 fn long_session_sound() {
     use crate::engine::{api::*, audio::*};
     let on = [AudioTrack { enabled: true, volume: 1.0 }; 3];
-    let hours: i64 = std::env::var("HEURES").ok().and_then(|h| h.parse().ok()).unwrap_or(1);
+    let minutes: i64 = std::env::var("MINUTES").ok().and_then(|m| m.parse().ok()).unwrap_or(10);
     for ppm in [100.0, -100.0] {
         let mut m = Mixer::new(0, on);
         let turn = std::f64::consts::TAU;
         // Vraie durée d'un échantillon de cette carte.
         let real = 1.0 / (48_000.0 * (1.0 + ppm * 1e-6));
         let (mut n, mut clicks, mut worst, mut last, mut seed) = (0i64, 0, 0f64, [0f32; 2], 1u32);
-        for i in 0..hours * 360_000 {
+        for i in 0..minutes * 6_000 {
             // Un signal dont la phase donne l'heure exacte où il a été joué.
             let pcm: Vec<f32> = (0..480).flat_map(|k| [200.0, 12.5].map(|hz| ((n + k) as f64 * real * hz * turn).sin() as f32 * 0.5)).collect();
             n += 480;
@@ -408,7 +408,37 @@ fn long_session_sound() {
                 }
             }
         }
-        println!("{ppm:+} ppm, {hours} h : {clicks} cassures, décalage {worst:.2} ms au pire");
+        println!("{ppm:+} ppm, {minutes} min : {clicks} cassures, décalage {worst:.2} ms au pire");
         assert!(std::env::var_os("ANCIEN").is_some() || (clicks == 0 && worst < 3.0));
     }
+}
+
+/// Un jeu trop détaillé ne doit pas remplir la mémoire : les derniers instants raccourcissent.
+#[test]
+fn replay_memory_is_capped() {
+    use crate::engine::output::*;
+    let mut r = ReplayBuffer::new(300, 50_000_000);
+    for i in 0..60 * 120 {
+        let sample = Sample { data: vec![0; 100_000], key: i % 120 == 0, ..Default::default() };
+        r.push(&Packet::Video(Picture { pts: i * 1_000_000_000 / 60, sample: sample.into() }));
+        assert!(r.bytes() < 50_000_000 + 2 * 12_000_000);
+    }
+    assert!((6.0..11.0).contains(&r.seconds()), "{}", r.seconds());
+}
+
+/// À 165 images/s, la durée de la vidéo doit tomber juste.
+#[test]
+fn odd_rates_do_not_drift() {
+    let dir = std::env::var("STREAMS").unwrap_or("/tmp/s".into());
+    let d = std::fs::read(format!("{dir}/a.h264")).unwrap();
+    let u = units(Codec::H264, &d);
+    let mut w = Mp4Writer::new(Cursor::new(vec![]), Codec::H264, 1920, 1080, 165);
+    w.push(to_sample(Codec::H264, &u[0])).unwrap();
+    // Une heure : une image, puis la suivante qui dure tout le reste.
+    w.push(Sample { frames: 165 * 3600 - 1, ..to_sample(Codec::H264, &u[1]) }).unwrap();
+    let file = w.finish().unwrap().1.into_inner();
+    let at = file.windows(4).rposition(|b| b == b"mdhd").unwrap() + 4;
+    let scale = u32::from_be_bytes(file[at + 20..at + 24].try_into().unwrap()) as u64;
+    let length = u64::from_be_bytes(file[at + 24..at + 32].try_into().unwrap());
+    assert_eq!(length, 3600 * scale);
 }

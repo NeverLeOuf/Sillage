@@ -29,12 +29,8 @@ fn choice(mode: Mode, pc: &Pc) -> Option<(Codec, Quality, u32, u32)> {
     Some((codec, quality, pc.height.min(max), 60))
 }
 
-/// Applique le mode de `new`, ou passe en `Custom` si un réglage d'image vient d'être changé à la main.
-pub fn apply(old: Option<&Settings>, new: &mut Settings, pc: &Pc) {
-    let image = |s: &Settings| (s.codec, s.quality, s.max_height, s.fps);
-    if old.is_some_and(|o| o.mode == new.mode && image(o) != image(new)) {
-        new.mode = Mode::Custom;
-    }
+/// Remplace les réglages d'image par ceux du mode. `Custom` garde ceux reçus.
+pub fn apply(new: &mut Settings, pc: &Pc) {
     if let Some((codec, quality, height, fps)) = choice(new.mode, pc) {
         (new.codec, new.quality, new.fps) = (codec, quality, fps);
         // Pas de limite quand la source est déjà assez petite : une autre source peut suivre.
@@ -80,10 +76,11 @@ pub fn stream(s: &Settings, pc: &Pc) -> StreamPlan {
         let codec = if s.service == Service::YouTube { s.codec } else { codec };
         return StreamPlan { codec, height, fps, kbps: s.stream_kbps };
     }
-    // (hauteur, débit minimal pour une image nette en jeu, débit utile), à 60 images/s.
+    // (hauteur, débit minimal pour une image nette en jeu, débit utile), à 60 images/s. Débits utiles : aide de YouTube,
+    // limite officielle de 6 000 chez Twitch.
     let steps: &[(u32, u32, u32)] = match (s.service, codec) {
-        (Service::YouTube, Codec::H264) => &[(2160, 35_000, 45_000), (1440, 16_000, 24_000), (1080, 7_000, 12_000), (720, 3_500, 7_000)],
-        (Service::YouTube, _) => &[(2160, 25_000, 35_000), (1440, 12_000, 18_000), (1080, 5_500, 10_000), (720, 2_800, 5_000)],
+        (Service::YouTube, Codec::H264) => &[(2160, 35_000, 50_000), (1440, 20_000, 34_000), (1080, 8_000, 17_000), (720, 3_500, 8_000)],
+        (Service::YouTube, _) => &[(2160, 25_000, 35_000), (1440, 14_000, 24_000), (1080, 6_000, 12_000), (720, 2_800, 6_000)],
         (Service::Kick, _) => &[(1080, 5_500, 8_000), (720, 3_000, 4_500)],
         _ => &[(1080, 5_000, 6_000), (720, 3_000, 4_500)],
     };
