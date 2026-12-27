@@ -9,7 +9,7 @@ use super::check;
 use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
 use super::platform::{self, camera, desktop, remote, sound};
 use super::scene::{plain, Stage};
-use super::video::{preview_size, write_png, EncoderSpec, Rate, Shape};
+use super::video::{preview_size, PREVIEW_FPS, write_png, EncoderSpec, Rate, Shape};
 use super::Engine;
 use crate::bits::Codec;
 use serde::{Deserialize, Serialize};
@@ -188,8 +188,8 @@ struct Core {
     session: Option<Session>,
     number: u64,
     source: Option<SavedSource>,
-    /// L'interface veut l'aperçu.
-    watch: bool,
+    /// Cadence de l'aperçu voulu par l'interface.
+    watch: Option<u32>,
     preview: Arc<Mutex<Option<Arc<Thumbnail>>>>,
     last_image: Arc<Mutex<Option<Arc<Thumbnail>>>>,
     keys: platform::Shortcuts,
@@ -225,7 +225,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let last_image: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
     let engine = Engine { tx: tx.clone(), state: state.clone(), preview: preview.clone(), last_image: last_image.clone(), thread: Default::default() };
     let thread = std::thread::Builder::new().name("moteur".into()).spawn(move || {
-        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source, watch: false, preview, last_image, keys, talking: false, testing: false, usage: None };
+        let mut c = Core { state, tx, hub: Default::default(), session: None, number: 0, source, watch: None, preview, last_image, keys, talking: false, testing: false, usage: None };
         let mut next = Instant::now();
         loop {
             let wait = if c.session.is_some() { Duration::from_millis(100) } else { Duration::from_secs(5) };
@@ -489,7 +489,7 @@ impl Core {
             }
             Command::TestUpload => Ok(()),
             Command::SetPreview(on) => {
-                self.watch = on.is_some();
+                self.watch = on.map(|f| f.clamp(1, PREVIEW_FPS));
                 if on.is_some() {
                     self.show_preview();
                 } else {
@@ -678,7 +678,7 @@ impl Core {
     fn grab(&self, size: impl FnOnce(u32, u32) -> (u32, u32)) -> Option<Thumbnail> {
         let s = self.session.as_ref()?;
         let (send, one) = mpsc::sync_channel(1);
-        let b = s.capture.add_preview(size(s.capture.info.width, s.capture.info.height), move |t| {
+        let b = s.capture.add_preview(size(s.capture.info.width, s.capture.info.height), PREVIEW_FPS, move |t| {
             let _ = send.try_send(t);
         });
         let b = b.ok()?;
@@ -732,17 +732,20 @@ impl Core {
 
     /// Montre l'aperçu s'il est demandé et possible. Il ne doit jamais empêcher d'enregistrer.
     fn show_preview(&mut self) {
-        if !self.watch || self.source.is_none() || self.edit(|s| s.busy) {
+        let Some(fps) = self.watch else { return };
+        if self.source.is_none() || self.edit(|s| s.busy) {
             return;
         }
         let (slot, tx) = (self.preview.clone(), self.tx.clone());
         let r = self.session().and_then(|s| {
             if s.preview.is_none() {
                 let size = preview_size(s.capture.info.width, s.capture.info.height);
-                s.preview = Some(s.capture.add_preview(size, move |t| {
+                s.preview = Some(s.capture.add_preview(size, fps, move |t| {
                     *slot.lock().unwrap() = Some(Arc::new(t));
                     let _ = tx.send(Msg::Preview);
                 })?);
+            } else if let Some(b) = &s.preview {
+                s.capture.set_preview_fps(b, fps);
             }
             Ok(())
         });
@@ -882,7 +885,7 @@ impl Core {
         if s.local.is_none() {
             let fps = s.format.fps;
             s.format.codec = set.codec;
-            let spec = EncoderSpec { codec: set.codec, rate: rate(&set), fps };
+            let spec = EncoderSpec { codec: set.codec, rate: rate(&set), fps, max_height: None };
             {
                 let mut h = hub.lock().unwrap();
                 (h.last, h.seen) = (None, Some(Instant::now()));
@@ -991,7 +994,7 @@ impl Core {
         let s = self.session()?;
         let format = Format { codec, ..s.format.clone() };
         let live = Arc::new(Live::start(target, format, set.stream_kbps));
-        let spec = EncoderSpec { codec, rate: Rate::Constant(set.stream_kbps), fps: s.format.fps };
+        let spec = EncoderSpec { codec, rate: Rate::Constant(set.stream_kbps), fps: s.format.fps, max_height: None };
         let out = live.clone();
         s.live = Some(s.capture.add(spec, move |p| out.video(&p))?);
         hub.lock().unwrap().live = Some(live);
