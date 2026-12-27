@@ -253,7 +253,7 @@ impl App {
     pub fn edit_layers(&mut self, ui: &mut Ui, view: Rect) {
         let Some(scene) = self.draft.scenes.get_mut(self.draft.scene) else { return };
         let on_screen = |r: [f32; 4]| Rect::from_min_size(view.min + vec2(r[0], r[1]) * view.size(), vec2(r[2], r[3]) * view.size());
-        let r = ui.interact(view, ui.id().with("calques"), Sense::click_and_drag());
+        let r = ui.interact(view, ui.scope_id().with("calques"), Sense::click_and_drag());
         let Some(at) = r.interact_pointer_pos().or(r.hover_pos()) else {
             return self.draw_selection(ui, view);
         };

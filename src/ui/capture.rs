@@ -20,10 +20,18 @@ pub struct Capture {
     shown: Option<Arc<Thumbnail>>,
     /// Source pour laquelle l'aperçu a été demandé, et quand. `None` : à demander.
     asked: Option<Instant>,
+    /// Images par seconde demandées.
+    rate: Option<u32>,
     off_sent: Option<Instant>,
     search: String,
     stop_stream: Option<Instant>,
 }
+
+const MODES: [(Mode, &str, &str, &str); 3] = [
+    (Mode::Competitive, icon::LIGHTNING, "Compétitif", "Le plus léger"),
+    (Mode::Balanced, icon::SCALES, "Équilibré", "Recommandé"),
+    (Mode::Quality, icon::CLAPPER, "Qualité", "Montage et YouTube"),
+];
 
 pub const QUALITIES: [(Quality, &str, &str); 5] = [
     (Quality::Low, "Légère", "Petits fichiers. Les scènes rapides perdent des détails."),
@@ -66,11 +74,19 @@ impl App {
         if self.shared.paused.swap(false, Ordering::Relaxed) {
             self.capture.asked = None;
         }
-        let want = self.prefs.preview && self.tab == Tab::Capture && self.state.source.is_some();
-        if want {
-            if self.capture.asked.is_none() && !self.state.busy {
-                self.capture.asked = Some(Instant::now());
-                self.send(Command::SetPreview(Some(30)));
+        let shown = self.prefs.preview && self.tab == Tab::Capture && self.state.source.is_some();
+        // Fluide quand on le regarde. Derrière un jeu il ne coûte rien, sauf si on l'a voulu sur un second écran.
+        let rate = match (shown, self.front()) {
+            (false, _) => None,
+            (true, true) => Some(30),
+            (true, false) => self.prefs.second_screen.then_some(5),
+        };
+        if rate.is_some() {
+            let new = self.capture.asked.is_none() && !self.state.busy;
+            if new || self.state.preview && self.capture.rate != rate {
+                self.capture.asked.get_or_insert_with(Instant::now);
+                self.capture.rate = rate;
+                self.send(Command::SetPreview(rate));
             }
             return;
         }
@@ -79,31 +95,34 @@ impl App {
             self.capture.off_sent = Some(Instant::now());
             self.send(Command::SetPreview(None));
             ctx.request_repaint_after(PATIENCE);
+        } else if !self.state.preview {
+            self.capture.off_sent = None;
         }
     }
 
     fn choose_source(&mut self, kind: SourceKind) {
         self.capture.asked = None;
+        self.capture.shown = None;
         self.send(Command::ChooseSource(kind));
     }
 
     pub fn capture_tab(&mut self, ui: &mut Ui) {
         let side = egui::Frame::new().fill(theme::SIDE).inner_margin(egui::Margin::same(0));
-        egui::Panel::right("commandes").exact_size(296.0).resizable(false).frame(side).show(ui, |ui| {
+        egui::Panel::right("commandes").exact_size(308.0).resizable(false).frame(side).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
                     self.record_box(ui);
                     gap(ui);
-                    self.layers_box(ui);
-                    gap(ui);
                     self.stream_box(ui);
                     gap(ui);
                     self.sound_box(ui);
+                    gap(ui);
+                    self.layers_box(ui);
                 });
             });
         });
         let tool = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(12, 0));
-        egui::Panel::top("source").exact_size(44.0).show_separator_line(false).frame(tool).show(ui, |ui| self.source_bar(ui));
+        egui::Panel::top("source").exact_size(52.0).show_separator_line(false).frame(tool).show(ui, |ui| self.source_bar(ui));
         let strip = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 10 });
         egui::Panel::bottom("instants").exact_size(108.0).show_separator_line(false).frame(strip).show(ui, |ui| self.replay_box(ui));
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| self.preview(ui));
@@ -139,7 +158,7 @@ impl App {
             ui.add_space(8.0);
             self.scene_tabs(ui);
             if self.state.busy {
-                ui.add(egui::Spinner::new().size(14.0));
+                waiting(ui);
                 let choosing = cfg!(not(windows)) && self.state.source.is_none();
                 ui.label(dim(if choosing { "Choisissez dans la fenêtre du bureau…" } else { "Démarrage de la capture…" }));
             }
@@ -162,25 +181,29 @@ impl App {
         let area = ui.available_rect_before_wrap().shrink2(vec2(12.0, 0.0));
         let live = self.state.preview.then(|| self.engine.preview()).flatten();
         let still = self.state.source.as_ref().and_then(|s| s.thumbnail.clone());
-        let image = if self.prefs.preview { live.clone().or(still) } else { None };
+        // En veille, la dernière image vue vaut mieux que celle du début.
+        let last = self.capture.shown.clone().filter(|_| self.state.source.is_some());
+        let image = if self.prefs.preview { live.clone().or(last).or(still) } else { None };
         if let Some(i) = &image {
             self.capture.upload(ui.ctx(), i);
         }
         let ratio = image.as_ref().map_or(16.0 / 9.0, |i| i.width as f32 / i.height.max(1) as f32);
         let size = if area.width() / area.height() > ratio { vec2(area.height() * ratio, area.height()) } else { vec2(area.width(), area.width() / ratio) };
         let rect = Rect::from_center_size(area.center(), size);
-        ui.painter().rect_filled(area, 0, Color32::from_rgb(0x12, 0x13, 0x14));
+        ui.painter().rect_filled(area, 8, theme::FIELD);
 
         if let (Some(t), true) = (&self.capture.texture, image.is_some()) {
             // Une image fixe est assombrie, pour ne pas passer pour le direct.
-            let tint = if live.is_some() { Color32::WHITE } else { Color32::from_gray(110) };
-            ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+            let tint = if live.is_some() { Color32::WHITE } else { Color32::from_gray(90) };
+            egui::Image::new((t.id(), rect.size())).corner_radius(8).tint(tint).paint_at(ui, rect);
         }
         if self.state.source.is_none() {
             return self.first_choice(ui, area);
         }
         if !self.prefs.preview {
             centered(ui.painter(), area, "Aperçu masqué", theme::DIM);
+        } else if live.is_none() && !self.front() {
+            centered(ui.painter(), rect, "Aperçu en veille : il ne prend rien au jeu.", theme::TEXT);
         } else if live.is_none() {
             let waiting = self.state.busy || self.capture.asked.is_none_or(|t| t.elapsed() < PATIENCE);
             if waiting {
@@ -196,8 +219,8 @@ impl App {
         if live.is_some() {
             self.edit_layers(ui, rect);
         }
-        let edge = if self.state.recording.is_some() { theme::RED } else { theme::LINE };
-        ui.painter().rect_stroke(area, 0, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let (width, edge) = if self.state.recording.is_some() { (2.0, theme::RED) } else { (1.0, theme::LINE) };
+        ui.painter().rect_stroke(area, 8, Stroke::new(width, edge), StrokeKind::Inside);
         self.news(ui, area);
     }
 
@@ -227,18 +250,23 @@ impl App {
     }
 
     fn first_choice(&mut self, ui: &mut Ui, area: Rect) {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(area.center(), vec2(360.0, 120.0))), |ui| {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(area.center(), vec2(460.0, 150.0))), |ui| {
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Que voulez-vous filmer ?").heading());
-                ui.label(dim("L'image apparaît ici avant d'enregistrer."));
-                ui.add_space(10.0);
+                ui.label(RichText::new("Que voulez-vous filmer ?").heading().size(20.0));
+                ui.add_space(2.0);
+                let info = self.state.modes.iter().find(|m| m.mode == self.draft.mode);
+                ui.label(dim(match (&self.state.gpu, info) {
+                    (Some(g), Some(m)) if g.problem.is_none() => format!("{} reconnue, réglages prêts en {}p.", g.name, m.height),
+                    _ => "L'image apparaît ici avant d'enregistrer.".into(),
+                }));
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!self.state.busy, |ui| {
-                        let size = vec2(176.0, 34.0);
-                        if strong(ui, with_icon(icon::WINDOW, "Une fenêtre"), theme::KEEP, theme::KEEP_HOVER, size).clicked() {
+                        let size = vec2((ui.available_width() - ui.spacing().item_spacing.x) / 2.0, 42.0);
+                        if strong(ui, with_icon(icon::WINDOW, "Mon jeu"), theme::KEEP, theme::KEEP_HOVER, size).clicked() {
                             self.choose_source(SourceKind::Window);
                         }
-                        if ui.add(wide_button(with_icon(icon::SCREEN, "Un écran"), size)).clicked() {
+                        if ui.add(wide_button(with_icon(icon::SCREEN, "Tout l'écran"), size)).clicked() {
                             self.choose_source(SourceKind::Screen);
                         }
                     });
@@ -294,11 +322,11 @@ impl App {
             r.clone().on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
         }
         let p = ui.painter_at(rect.expand(1.0));
-        p.rect_filled(band, 3, theme::FIELD);
+        p.rect_filled(band, 6, theme::FIELD);
         if on {
             let from = x(self.prefs.keep as f32);
             let waves = self.shared.waves.lock().unwrap();
-            p.rect_filled(Rect::from_x_y_ranges(from..=band.right(), band.y_range()), 0, theme::KEPT);
+            p.rect_filled(Rect::from_x_y_ranges(from..=band.right(), band.y_range()), 6, theme::KEPT);
             // Un trait tous les 3 pixels : le plus fort des niveaux de cet intervalle.
             let n = (band.width() / 3.0) as usize;
             let per = total as f32 * 10.0 / n as f32;
@@ -310,7 +338,7 @@ impl App {
                 let v = waves.levels.iter().rev().skip(a).take(b - a).fold(0.0f32, |m, v| m.max(*v));
                 let px = band.right() - 1.5 - i as f32 * 3.0;
                 let h = (v.sqrt() * band.height() * 0.42).max(1.0);
-                let c = if px >= from { Color32::from_rgb(0x8f, 0xbd, 0xe2) } else { Color32::from_rgb(0x5c, 0x60, 0x67) };
+                let c = if px >= from { theme::ACCENT } else { theme::EDGE };
                 p.line_segment([pos2(px, band.center().y - h), pos2(px, band.center().y + h)], Stroke::new(1.5, c));
             }
             for m in self.state.replay.iter().flat_map(|r| &r.marks) {
@@ -319,7 +347,7 @@ impl App {
             p.line_segment([pos2(from, band.top()), pos2(from, band.bottom())], Stroke::new(2.0, Color32::WHITE));
             p.rect_filled(Rect::from_center_size(pos2(from, band.center().y), vec2(7.0, 18.0)), 2, Color32::WHITE);
         }
-        p.rect_stroke(band, 3, Stroke::new(1.0, theme::LINE), StrokeKind::Inside);
+        p.rect_stroke(band, 6, Stroke::new(1.0, theme::LINE), StrokeKind::Inside);
         let step = [5, 10, 15, 30, 60].into_iter().find(|s| total / s <= 8).unwrap_or(60);
         for t in (0..=total).step_by(step as usize) {
             let (align, text) = match t {
@@ -327,13 +355,13 @@ impl App {
                 t if t == total => (Align2::LEFT_BOTTOM, format!("-{}", span(t))),
                 t => (Align2::CENTER_BOTTOM, format!("-{}", span(t))),
             };
-            p.text(pos2(x(t as f32), rect.bottom()), align, text, FontId::proportional(10.5), if on { theme::DIM } else { theme::EDGE });
+            p.text(pos2(x(t as f32), rect.bottom()), align, text, FontId::proportional(11.0), if on { theme::DIM } else { theme::EDGE });
         }
     }
 
     fn record_box(&mut self, ui: &mut Ui) {
         let ready = self.state.source.is_some() && !self.state.busy;
-        let wide = vec2(ui.available_width(), 38.0);
+        let wide = vec2(ui.available_width(), 44.0);
         let recording = self.state.recording.clone();
         ui.add_enabled_ui(ready || recording.is_some(), |ui| match &recording {
             None => {
@@ -343,9 +371,9 @@ impl App {
             }
             Some(r) => {
                 ui.horizontal(|ui| {
-                    let small = vec2(44.0, 38.0);
+                    let small = vec2(46.0, 44.0);
                     let text = with_icon(icon::STOP, &format!("Arrêter  {}", clock(r.seconds as u64)));
-                    let main = vec2(ui.available_width() - 2.0 * (small.x + ui.spacing().item_spacing.x), 38.0);
+                    let main = vec2(ui.available_width() - 2.0 * (small.x + ui.spacing().item_spacing.x), 44.0);
                     if strong(ui, text, theme::CHOSEN, theme::EDGE, main).clicked() {
                         self.send(Command::StopRecording);
                     }
@@ -369,9 +397,60 @@ impl App {
             };
             ui.label(small(format!("{name}, {}{marks}", size(r.bytes))));
         }
-        ui.add_space(4.0);
-        let locked = recording.is_some() || self.state.replay.is_some();
-        ui.add_enabled_ui(!locked, |ui| {
+        ui.add_space(6.0);
+        self.mode_box(ui);
+    }
+
+    /// Les réglages d'image, sans jargon. Le détail n'apparaît que si on le demande.
+    pub fn mode_box(&mut self, ui: &mut Ui) {
+        if let Some(problem) = self.state.gpu.as_ref().and_then(|g| g.problem.as_ref()) {
+            ui.label(RichText::new(with_icon(icon::WARNING, problem)).color(theme::AMBER));
+            return;
+        }
+        let d = &self.draft;
+        let own = format!("{}, {}, {} images/s", codec_name(d.codec), d.max_height.map_or("taille de la source".into(), |h| format!("{h}p")), d.fps);
+        if self.state.recording.is_some() {
+            let name = MODES.iter().find(|m| m.0 == d.mode).map_or("Personnalisé", |m| m.2);
+            ui.label(small(format!("Mode {name}. Il se change à l'arrêt.")));
+            return;
+        }
+        if self.state.modes.is_empty() {
+            ui.label(small("Recherche de la carte graphique…"));
+            return;
+        }
+        let mut chosen = None;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for (mode, pic, name, tag) in MODES {
+                let Some(i) = self.state.modes.iter().find(|i| i.mode == mode) else { continue };
+                let detail = format!("{}p, {} images/s, environ {}/h", i.height, i.fps, size(i.mb_per_hour as u64 * 1_000_000));
+                if choice_card(ui, d.mode == mode, pic, name, tag, &detail).clicked() {
+                    chosen = Some(mode);
+                }
+            }
+            if choice_card(ui, d.mode == Mode::Custom, icon::SLIDERS, "Personnalisé", "", if d.mode == Mode::Custom { &own } else { "Pour tout régler soi-même" }).clicked() {
+                chosen = Some(Mode::Custom);
+            }
+        });
+        if let Some(m) = chosen.filter(|m| *m != self.draft.mode) {
+            self.draft.mode = m;
+            if m == Mode::Custom {
+                // Partir de ce que le mode précédent avait choisi.
+                let s = &self.state.settings;
+                (self.draft.codec, self.draft.quality, self.draft.max_height, self.draft.fps) = (s.codec, s.quality, s.max_height, s.fps);
+            }
+        }
+        if self.state.replay.is_some() {
+            ui.label(small("Changer l'image vide les derniers instants."));
+        }
+        if self.draft.mode == Mode::Custom {
+            ui.add_space(4.0);
+            self.image_details(ui);
+        }
+    }
+
+    fn image_details(&mut self, ui: &mut Ui) {
+        {
             let line = |ui: &mut Ui, name: &str, add: &mut dyn FnMut(&mut Ui)| {
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(vec2(72.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
@@ -381,12 +460,12 @@ impl App {
                     add(ui);
                 });
             };
+            let codecs = self.state.gpu.as_ref().map_or(vec![], |g| g.codecs.clone());
             let d = &mut self.draft;
             line(ui, "Qualité", &mut |ui| {
                 let name = QUALITIES.iter().find(|q| q.0 == d.quality).map_or("", |q| q.1);
                 select(ui, "qualité", ui.available_width(), name, |ui| {
                     for (q, name, help) in QUALITIES {
-                        let name = if q == Quality::High { format!("{name} (recommandée)") } else { name.into() };
                         ui.selectable_value(&mut d.quality, q, name).on_hover_text(help);
                     }
                 });
@@ -401,15 +480,14 @@ impl App {
                     }
                 });
             });
-            line(ui, "Encodeur", &mut |ui| {
-                segments(ui, &mut d.codec, &Codec::ALL.map(|c| (c, codec_name(c))));
+            // Un format que la carte ne sait pas écrire n'est pas un choix.
+            let codecs: Vec<_> = Codec::ALL.into_iter().filter(|c| codecs.contains(c) || *c == d.codec).map(|c| (c, codec_name(c))).collect();
+            line(ui, "Format", &mut |ui| {
+                segments(ui, &mut d.codec, &codecs);
             });
             line(ui, "Images/s", &mut |ui| {
                 segments(ui, &mut d.fps, &[(30, "30"), (60, "60"), (120, "120")]);
             });
-        });
-        if locked && recording.is_none() {
-            ui.label(small("Désactivez les derniers instants pour changer l'image."));
         }
     }
 
@@ -425,7 +503,7 @@ impl App {
         let wide = vec2(ui.available_width(), 32.0);
         if let Some(s) = self.state.stream.clone() {
             let (color, text) = match s.status {
-                StreamStatus::Live => (theme::GREEN, format!("En direct, {} kb/s", s.kbps)),
+                StreamStatus::Live => (theme::GREEN, format!("En direct, {}", mbps(s.kbps))),
                 StreamStatus::Connecting => (theme::AMBER, "Connexion en cours".into()),
                 StreamStatus::Reconnecting => (theme::AMBER, "Coupure, nouvelle tentative".into()),
             };
@@ -449,25 +527,31 @@ impl App {
         }
         let service = service_name(self.draft.service);
         let missing = if self.draft.stream_key.is_empty() {
-            Some(("la clé", "Ajouter la clé"))
+            Some(("la clé", format!("Relier {service}")))
         } else if needs_url(self.draft.service) && self.draft.stream_url.trim().is_empty() {
-            Some(("l'adresse", "Ajouter l'adresse"))
+            Some(("l'adresse", format!("Relier {service}")))
         } else {
             None
         };
         if let Some((what, add)) = missing {
-            ui.label(small(format!("Il manque {what} de {service}.")));
             if ui.add(wide_button(add, wide)).clicked() {
                 self.open_stream_settings();
             }
+            ui.label(small(format!("Il manque {what} de {service}. À faire une seule fois.")));
             return;
         }
         ui.add_enabled_ui(self.state.source.is_some() && !self.state.busy, |ui| {
-            if ui.add(wide_button(with_icon(icon::LIVE, &format!("Lancer le direct sur {service}")), wide)).clicked() {
+            if ui.add(wide_button(with_icon(icon::LIVE, &format!("Passer en direct sur {service}")), wide)).clicked() {
                 self.capture.stop_stream = None;
                 self.send(Command::StartStream);
             }
         });
+        if let Some(p) = &self.state.stream_plan {
+            ui.label(small(plan_text(p)));
+        }
+        if self.draft.stream_auto && self.state.upload.is_none() && ui.link(RichText::new("Adapter à ma connexion").small()).clicked() {
+            self.open_stream_settings();
+        }
     }
 
     fn open_stream_settings(&mut self) {
@@ -475,12 +559,37 @@ impl App {
         self.settings.section = super::settings::Section::Stream;
     }
 
+    /// Nom de l'application vocale, tel qu'on l'écrirait.
+    fn voice_name(&self) -> Option<String> {
+        let app = self.draft.voice_app.as_ref().or(self.state.voice_found.as_ref())?;
+        let app = app.strip_suffix(".exe").unwrap_or(app);
+        let mut c = app.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect())
+    }
+
     pub fn sound_box(&mut self, ui: &mut Ui) {
-        ui.label(title("Son"));
+        ui.horizontal(|ui| {
+            ui.label(title("Son"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (text, help) = if self.draft.separate_tracks {
+                    ("Pistes séparées", "Le fichier contient le mélange, puis chaque source sur sa propre piste. Au montage, on peut retirer Discord sans toucher au jeu.")
+                } else {
+                    ("Une seule piste", "Tout est mélangé. Les pistes séparées s'activent dans Réglages, Son.")
+                };
+                ui.label(small(text)).on_hover_text(help);
+            });
+        });
+        let voice = self.voice_name();
+        let running = self.active() || self.state.preview;
+        let voice_help = match &voice {
+            Some(v) => format!("{v} a sa propre piste, séparée du jeu."),
+            None => "Discord, TeamSpeak ou Mumble y vont tout seuls dès qu'on les entend.".into(),
+        };
+        let voice = voice.unwrap_or_else(|| "Discord et vocal".into());
         for (t, name, on_icon, off_icon, help) in [
             (Track::Game, "Jeu et PC", icon::SOUND, icon::SOUND_OFF, "Tout ce que joue le PC, sauf les applications vocales."),
-            (Track::Mic, "Micro", icon::MIC, icon::MIC_OFF, "Le micro par défaut du système."),
-            (Track::Voice, "Discord", icon::VOICE, icon::SOUND_OFF, "Discord, TeamSpeak, Mumble… sur leur propre piste."),
+            (Track::Mic, "Micro", icon::MIC, icon::MIC_OFF, "Il se choisit dans Réglages, Son."),
+            (Track::Voice, voice.as_str(), icon::VOICE, icon::SOUND_OFF, voice_help.as_str()),
         ] {
             let muted = t == Track::Mic && self.state.mic_muted;
             let a = &mut self.draft.audio[t as usize];
@@ -500,26 +609,19 @@ impl App {
                     }
                 }
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     ui.horizontal(|ui| {
                         ui.set_height(18.0);
                         ui.label(name).on_hover_text(help);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if on {
-                                ui.label(small(format!("{:.0} %", a.volume * 100.0)));
-                            } else {
+                            if !on {
                                 ui.label(small("Coupé").color(theme::RED_HOVER));
+                            } else if a.volume != 1.0 {
+                                ui.label(small(format!("{:.0} %", a.volume * 100.0)));
                             }
                         });
                     });
-                    meter(ui, level, on);
-                    ui.spacing_mut().slider_width = ui.available_width();
-                    ui.spacing_mut().interact_size.y = 18.0;
-                    let r = ui.add_enabled(on, egui::Slider::new(&mut a.volume, 0.0..=1.5).show_value(false));
-                    if r.double_clicked() {
-                        a.volume = 1.0;
-                    }
-                    r.on_hover_text("Double-clic : revenir à 100 %.");
+                    fader(ui, &mut a.volume, level, on, name).on_hover_text("Volume. Double-clic : revenir au niveau d'origine.");
                 });
             });
             if let Some(m) = unmute {
@@ -532,7 +634,7 @@ impl App {
                 };
             }
         }
-        if !self.active() && !self.state.preview {
+        if !running {
             ui.label(small("Les niveaux s'affichent pendant l'aperçu ou l'enregistrement."));
         }
     }
@@ -573,6 +675,15 @@ impl App {
             self.send(Command::Choose(chosen));
         }
     }
+}
+
+fn mbps(kbps: u32) -> String {
+    format!("{} Mb/s", format!("{:.1}", kbps as f32 / 1000.0).trim_end_matches(".0").replace('.', ","))
+}
+
+/// « 1080p, 60 images/s, 6 Mb/s ».
+pub fn plan_text(p: &StreamPlan) -> String {
+    format!("{}p, {} images/s, {}", p.height, p.fps, mbps(p.kbps))
 }
 
 /// Une aide suivie de sa touche, si elle en a une.

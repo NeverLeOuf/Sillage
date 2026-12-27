@@ -1,7 +1,7 @@
 //! Petits éléments partagés par les écrans.
 
 use super::theme::*;
-use eframe::egui::{self, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Layout, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Layout, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 /// Sépare un pictogramme de son texte.
 pub fn with_icon(icon: &str, text: &str) -> String {
@@ -52,6 +52,40 @@ pub fn icon_button(ui: &mut Ui, icon: &str, color: Color32, help: &str) -> Respo
     r.on_hover_text(help)
 }
 
+/// Écran de la navigation : le pictogramme au-dessus du nom.
+pub fn rail_button(ui: &mut Ui, icon: &str, name: &str, on: bool) -> Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
+    let active = r.hovered() || r.has_focus();
+    let p = ui.painter();
+    if on || active {
+        p.rect_filled(rect, 8, if on { CONTROL } else { SIDE });
+    }
+    let (pic, text) = if on { (ACCENT, Color32::WHITE) } else if active { (TEXT, TEXT) } else { (DIM, DIM) };
+    let family = if on { bold() } else { egui::FontFamily::Proportional };
+    p.text(rect.center_top() + vec2(0.0, 21.0), Align2::CENTER_CENTER, icon, FontId::new(21.0, family), pic);
+    p.text(rect.center_bottom() - vec2(0.0, 12.0), Align2::CENTER_CENTER, name, FontId::proportional(11.0), text);
+    r
+}
+
+/// Choix d'un mode : un nom clair, et en dessous ce qu'il donne sur ce PC.
+pub fn choice_card(ui: &mut Ui, on: bool, icon: &str, name: &str, tag: &str, detail: &str) -> Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    let enabled = ui.is_enabled();
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, format!("{name}, {detail}")));
+    let active = r.hovered() || r.has_focus();
+    let (fill, edge) = if on { (KEPT, ACCENT) } else if active { (HOVER, EDGE) } else { (CONTROL, CONTROL) };
+    let p = ui.painter();
+    p.rect(rect, 8, fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+    let family = if on { bold() } else { egui::FontFamily::Proportional };
+    p.text(pos2(rect.left() + 23.0, rect.center().y), Align2::CENTER_CENTER, icon, FontId::new(19.0, family), if on { ACCENT } else { DIM });
+    let left = rect.left() + 46.0;
+    let name = p.text(pos2(left, rect.top() + 16.0), Align2::LEFT_CENTER, name, FontId::new(13.0, bold()), TEXT);
+    p.text(pos2(name.right() + 8.0, name.center().y), Align2::LEFT_CENTER, tag, FontId::proportional(11.0), if on { ACCENT } else { DIM });
+    p.text(pos2(left, rect.top() + 33.0), Align2::LEFT_CENTER, detail, FontId::proportional(11.5), if on { TEXT } else { DIM });
+    r
+}
+
 /// Choix exclusif montré en entier : on voit toutes les options sans ouvrir de menu.
 pub fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let before = *value;
@@ -64,10 +98,10 @@ pub fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, 
             let (v, name) = &options[i];
             let on = *value == *v;
             let (first, last) = (i == 0, i + 1 == options.len());
-            let round = |b: bool| if b { 4 } else { 0 };
+            let round = |b: bool| if b { 6 } else { 0 };
             let radius = CornerRadius { nw: round(first), sw: round(first), ne: round(last), se: round(last) };
             let text = RichText::new(*name).color(if on { Color32::WHITE } else { TEXT });
-            let b = Button::new(text).fill(if on { CHOSEN } else { CONTROL }).stroke(Stroke::new(1.0, LINE)).corner_radius(radius);
+            let b = Button::new(text).fill(if on { CHOSEN } else { CONTROL }).stroke(Stroke::new(1.0, HOVER)).corner_radius(radius);
             if ui.add(b.selected(on)).clicked() {
                 *value = *v;
             }
@@ -77,7 +111,7 @@ pub fn segments<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, 
 }
 
 pub fn dialog(id: egui::Id) -> egui::Modal {
-    let frame = egui::Frame::new().fill(SIDE).stroke(Stroke::new(1.0, EDGE)).corner_radius(CornerRadius::same(6)).inner_margin(18);
+    let frame = egui::Frame::new().fill(SIDE).stroke(Stroke::new(1.0, EDGE)).corner_radius(CornerRadius::same(10)).inner_margin(20);
     egui::Modal::new(id).frame(frame)
 }
 
@@ -95,7 +129,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     let p = ui.painter();
     p.rect(rect, CornerRadius::same(9), fill, Stroke::new(1.0, if r.has_focus() { TEXT } else { EDGE }), StrokeKind::Inside);
     let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
-    p.circle_filled(egui::pos2(x, rect.center().y), 6.0, if *on { Color32::WHITE } else { DIM });
+    p.circle_filled(pos2(x, rect.center().y), 6.0, if *on { Color32::WHITE } else { DIM });
     r
 }
 
@@ -128,23 +162,64 @@ fn scale(level: f32) -> f32 {
     ((20.0 * level.max(1e-4).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
-/// Niveau d'une piste : vert, orange au-dessus de -20 dB, rouge au-dessus de -9 dB, comme dans OBS.
-pub fn meter(ui: &mut Ui, level: f32, on: bool) {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-    let p = ui.painter();
-    let zones = [(0.0, 40.0 / 60.0, GREEN), (40.0 / 60.0, 51.0 / 60.0, AMBER), (51.0 / 60.0, 1.0, RED_HOVER)];
+/// Volume d'une piste, avec son niveau dessiné dans le rail : on règle là où l'on regarde.
+pub fn fader(ui: &mut Ui, volume: &mut f32, level: f32, on: bool, name: &str) -> Response {
+    const MAX: f32 = 1.5;
+    let (rect, mut r) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), if on { Sense::click_and_drag() } else { Sense::hover() });
+    let rail = Rect::from_center_size(rect.center(), vec2(rect.width() - 12.0, 6.0));
+    let before = *volume;
+    if r.double_clicked() {
+        *volume = 1.0;
+    } else if let Some(p) = r.interact_pointer_pos().filter(|_| r.dragged() || r.clicked()) {
+        let v = ((p.x - rail.left()) / rail.width()).clamp(0.0, 1.0) * MAX;
+        // Le niveau d'origine se retrouve sans viser.
+        *volume = if (v - 1.0).abs() < 0.03 { 1.0 } else { v };
+    }
+    if r.has_focus() {
+        let step = ui.input(|i| i.num_presses(egui::Key::ArrowRight) as f32 - i.num_presses(egui::Key::ArrowLeft) as f32);
+        *volume = (*volume + step * 0.05).clamp(0.0, MAX);
+    }
+    if *volume != before {
+        r.mark_changed();
+    }
+    let value = *volume as f64 * 100.0;
+    r.widget_info(|| egui::WidgetInfo::slider(on, value, name));
+
     // Le niveau monte tout de suite et redescend doucement, pour rester lisible.
     let id = r.id.with("niveau");
     let last = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
     let now = scale(level).max(last - ui.input(|i| i.stable_dt).min(0.1) * 0.9);
     ui.data_mut(|d| d.insert_temp(id, now));
-    for (from, to, c) in zones {
-        let part = |a: f32, b: f32| Rect::from_x_y_ranges(rect.left() + rect.width() * a..=rect.left() + rect.width() * b, rect.y_range());
-        p.rect_filled(part(from, to), 0, c.gamma_multiply(if on { 0.22 } else { 0.08 }));
-        if on && now > from {
-            p.rect_filled(part(from, now.min(to)), 0, c);
+    let p = ui.painter();
+    p.rect_filled(rail, 3, CONTROL);
+    if on {
+        // Orange au-dessus de -20 dB, rouge au-dessus de -9 dB, comme dans OBS.
+        for (from, to, c) in [(0.0, 40.0 / 60.0, GREEN), (40.0 / 60.0, 51.0 / 60.0, AMBER), (51.0 / 60.0, 1.0, RED_HOVER)] {
+            if now > from {
+                let x = |a: f32| rail.left() + rail.width() * a;
+                let round = |b: bool| if b { 3 } else { 0 };
+                let end = now <= to;
+                let radius = CornerRadius { nw: round(from == 0.0), sw: round(from == 0.0), ne: round(end), se: round(end) };
+                p.rect_filled(Rect::from_x_y_ranges(x(from)..=x(now.min(to)), rail.y_range()), radius, c);
+            }
         }
+        let x = rail.left() + rail.width() * *volume / MAX;
+        let active = r.hovered() || r.dragged() || r.has_focus();
+        p.circle(pos2(x, rail.center().y), if active { 7.5 } else { 6.5 }, Color32::WHITE, Stroke::new(2.0, SIDE));
     }
+    r
+}
+
+/// Attente. Le rond d'egui se redessinerait sans arrêt, donc aux dépens du jeu : celui-ci suffit à dix images par seconde.
+pub fn waiting(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+    let step = (ui.input(|i| i.time) * 10.0) as usize % 8;
+    for i in 0..8 {
+        let a = std::f32::consts::TAU * i as f32 / 8.0;
+        let age = (step + 8 - i) % 8;
+        ui.painter().circle_filled(rect.center() + egui::Vec2::angled(a) * 5.5, 1.4, TEXT.gamma_multiply(1.0 - age as f32 * 0.12));
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
 }
 
 /// Bandeau d'information. Vrai si l'utilisateur le ferme.

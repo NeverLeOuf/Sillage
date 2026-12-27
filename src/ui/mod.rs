@@ -9,6 +9,7 @@ mod settings;
 mod system;
 mod theme;
 mod thumbs;
+mod toast;
 mod tray;
 mod videos;
 mod widgets;
@@ -35,11 +36,15 @@ struct Prefs {
     replay_at_start: bool,
     /// Longueur choisie sur la frise.
     keep: u32,
+    /// Garder un aperçu lent quand une autre fenêtre est devant, pour un second écran.
+    second_screen: bool,
+    /// Confirmer en jeu, par-dessus tout le reste, ce qu'une touche vient de faire.
+    toast: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { preview: true, background: true, replay_at_start: false, keep: 30 }
+        Prefs { preview: true, background: true, replay_at_start: false, keep: 30, second_screen: false, toast: true }
     }
 }
 
@@ -60,6 +65,14 @@ impl Prefs {
     }
 }
 
+/// Une seconde, c'est trop pour suivre un jeu sur un second écran ; trente images, c'est trop pour la carte.
+const SLOW_PREVIEW: Duration = Duration::from_millis(200);
+/// Plus vite que 250 images par seconde, la fenêtre prendrait au jeu un travail que personne ne voit : une
+/// souris à 8 000 Hz suffirait à la redessiner sans arrêt.
+const FASTEST_FRAME: Duration = Duration::from_millis(4);
+/// Un aller-retour rapide vers une autre fenêtre ne coupe rien.
+const GRACE: Duration = Duration::from_millis(500);
+
 /// Ce que se partagent le moteur, l'icône et la fenêtre.
 #[derive(Default)]
 struct Shared {
@@ -71,7 +84,10 @@ struct Shared {
     /// Volume du mélange, dix fois par seconde, pour dessiner la frise.
     waves: Mutex<Waves>,
     painted: Mutex<Option<Instant>>,
-    seen: Mutex<Seen>,
+    /// Faux quand une autre fenêtre est devant : un jeu, presque toujours.
+    front: AtomicBool,
+    seen: Mutex<Option<Seen>>,
+    toast: OnceLock<toast::Toast>,
     /// Dernier fichier écrit, annoncé quelques secondes dans la fenêtre.
     news: Mutex<Option<(Instant, &'static str, PathBuf)>>,
     /// L'aperçu a été coupé parce que la fenêtre n'était plus visible.
@@ -99,7 +115,64 @@ struct Seen {
     clip: Option<PathBuf>,
     recording: Option<PathBuf>,
     screenshot: Option<PathBuf>,
-    export: Option<PathBuf>,
+    /// Repères posés dans l'enregistrement en cours, s'il y en a un, et s'il est en pause.
+    marks: Option<(usize, bool)>,
+    muted: bool,
+    live: Option<StreamStatus>,
+    scene: String,
+    error: Option<String>,
+}
+
+impl Seen {
+    fn of(s: &State) -> Seen {
+        Seen {
+            shows: s.show_requests,
+            clip: s.last_clip.clone(),
+            recording: s.last_recording.clone(),
+            screenshot: s.last_screenshot.clone(),
+            marks: s.recording.as_ref().map(|r| (r.marks.len(), r.paused)),
+            muted: s.mic_muted,
+            live: s.stream.as_ref().map(|s| s.status),
+            scene: s.settings.scenes.get(s.settings.scene).map(|s| s.name.clone()).unwrap_or_default(),
+            error: s.alert.as_ref().filter(|a| a.level == Level::Error).map(|a| a.text.clone()),
+        }
+    }
+
+    /// Ce qui mérite d'être confirmé à quelqu'un qui joue. Le plus grave d'abord.
+    fn since(&self, old: &Seen) -> Option<(toast::Kind, String)> {
+        use toast::Kind::*;
+        let say = |k, t: &str| Some((k, t.to_string()));
+        if let Some(e) = self.error.as_ref().filter(|_| self.error != old.error) {
+            return Some((Problem, capitalize(e)));
+        }
+        if self.live != old.live {
+            match self.live {
+                Some(StreamStatus::Live) => return say(Red, "En direct"),
+                Some(StreamStatus::Reconnecting) => return say(Problem, "Direct coupé, nouvelle tentative"),
+                Some(StreamStatus::Connecting) => {}
+                None => return say(Done, "Direct terminé"),
+            }
+        }
+        if self.clip != old.clip && self.clip.is_some() {
+            return say(Done, "Clip gardé");
+        }
+        if self.recording != old.recording && self.recording.is_some() {
+            return say(Done, "Vidéo enregistrée");
+        }
+        match (old.marks, self.marks) {
+            (None, Some(_)) => return say(Red, "Enregistrement lancé"),
+            (Some((_, a)), Some((_, b))) if a != b => return say(if b { Done } else { Red }, if b { "Enregistrement en pause" } else { "Enregistrement repris" }),
+            (Some((a, _)), Some((b, _))) if b > a => return say(Done, "Repère posé"),
+            _ => {}
+        }
+        if self.screenshot != old.screenshot && self.screenshot.is_some() {
+            return say(Done, "Capture d'écran enregistrée");
+        }
+        if self.muted != old.muted {
+            return say(if self.muted { Muted } else { Mic }, if self.muted { "Micro coupé" } else { "Micro ouvert" });
+        }
+        (self.scene != old.scene).then(|| (Done, format!("Scène {}", self.scene)))
+    }
 }
 
 impl Shared {
@@ -135,10 +208,16 @@ impl Shared {
             self.waves.lock().unwrap().levels.clear();
         }
 
-        let new = Seen { shows: s.show_requests, clip: s.last_clip.clone(), recording: s.last_recording.clone(), screenshot: s.last_screenshot.clone(), export: s.last_export.clone() };
-        let old = std::mem::replace(&mut *self.seen.lock().unwrap(), new.clone());
+        let new = Seen::of(&s);
+        let old = self.seen.lock().unwrap().replace(new.clone()).unwrap_or_else(|| new.clone());
         if new.shows != old.shows {
             self.wish(Wish::Show);
+        }
+        let front = self.front.load(Ordering::Relaxed);
+        if !front {
+            if let (Some((kind, text)), Some(t)) = (new.since(&old), self.toast.get()) {
+                t.show(kind, text);
+            }
         }
         if let Some(p) = new.screenshot.filter(|p| Some(p) != old.screenshot.as_ref()) {
             *self.news.lock().unwrap() = Some((Instant::now(), "Capture d'écran enregistrée", p));
@@ -160,8 +239,11 @@ impl Shared {
             engine.send(Command::SetPreview(None));
         }
         tray.update(&s);
+        // Derrière un jeu, rien ne presse : la fenêtre ne se redessine plus à chaque niveau de son.
+        let pace = if front { Duration::ZERO } else if s.preview { SLOW_PREVIEW } else { Duration::from_secs(1) };
+        let wait = pace.saturating_sub(self.painted.lock().unwrap().map_or(pace, |t| t.elapsed()));
         if let Some(c) = &*self.window.lock().unwrap() {
-            c.request_repaint();
+            c.request_repaint_after(wait);
         }
     }
 }
@@ -178,7 +260,9 @@ pub fn run(demo: bool, hidden: bool) {
     let on_change = move || s.changed(&tray);
     let engine = if demo { Engine::fake(on_change) } else { Engine::start(on_change) };
     let _ = shared.engine.set(engine.clone());
-    if Prefs::load().replay_at_start && engine.state().source.is_some() {
+    let prefs = Prefs::load();
+    let _ = shared.toast.set(toast::Toast::new(prefs.toast));
+    if prefs.replay_at_start && engine.state().source.is_some() {
         engine.send(Command::SetReplay(true));
     }
 
@@ -202,6 +286,7 @@ pub fn run(demo: bool, hidden: bool) {
         let r = window(&shared);
         *shared.window.lock().unwrap() = None;
         *shared.painted.lock().unwrap() = None;
+        shared.front.store(false, Ordering::Relaxed);
         engine.send(Command::SetPreview(None));
         system::give_back_memory();
         if let Err(e) = r {
@@ -222,8 +307,8 @@ fn window(shared: &Arc<Shared>) -> eframe::Result {
             .with_title("Sillage")
             .with_app_id("sillage")
             .with_icon(icon)
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([860.0, 560.0]),
+            .with_inner_size([1200.0, 780.0])
+            .with_min_inner_size([900.0, 560.0]),
         // Attendre l'écran bloquerait le fil quand un jeu recouvre la fenêtre.
         glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         multisampling: 0,
@@ -258,6 +343,9 @@ struct App {
     draft: Settings,
     changed_at: Option<Instant>,
     sent_at: Option<Instant>,
+    /// Depuis quand une autre fenêtre est devant.
+    behind: Option<Instant>,
+    last_frame: Option<Instant>,
     capture: capture::Capture,
     scenes: scenes::Scenes,
     videos: videos::Videos,
@@ -274,6 +362,8 @@ impl App {
             tab: Tab::Capture,
             changed_at: None,
             sent_at: None,
+            behind: None,
+            last_frame: None,
             capture: Default::default(),
             scenes: Default::default(),
             videos: Default::default(),
@@ -304,7 +394,19 @@ impl App {
         const PAUSE: Duration = Duration::from_millis(150);
         match self.changed_at {
             Some(t) if t.elapsed() >= PAUSE => {
+                let image = |s: &Settings| (s.mode, s.codec, s.quality, s.record_kbps, s.max_height, s.fps);
+                // L'image des derniers instants ne change pas en route : ils repartent de zéro.
+                let restart = self.state.replay.is_some() && self.state.recording.is_none() && image(&self.draft) != image(&self.state.settings);
+                if restart && ctx.input(|i| i.pointer.any_down()) {
+                    return ctx.request_repaint_after(PAUSE);
+                }
+                if restart {
+                    self.send(Command::SetReplay(false));
+                }
                 self.send(Command::SetSettings(self.draft.clone()));
+                if restart {
+                    self.send(Command::SetReplay(true));
+                }
                 (self.changed_at, self.sent_at) = (None, Some(Instant::now()));
             }
             Some(_) => ctx.request_repaint_after(PAUSE),
@@ -313,42 +415,62 @@ impl App {
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (tab, name) in [(Tab::Capture, "Capture"), (Tab::Videos, "Vidéos"), (Tab::Settings, "Réglages")] {
-                let on = self.tab == tab;
-                let text = egui::RichText::new(name).color(if on { egui::Color32::WHITE } else { theme::DIM });
-                let r = ui.add(egui::Button::new(text).frame_when_inactive(on).min_size(egui::vec2(84.0, 30.0)).selected(on));
-                if r.clicked() {
-                    self.tab = tab;
-                }
+    /// Note si une autre fenêtre est passée devant.
+    fn watch_front(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        // Le choix du bureau passe devant pendant qu'une capture démarre : ce n'est pas un départ.
+        if focused || self.state.busy {
+            self.behind = None;
+        } else {
+            self.behind.get_or_insert_with(Instant::now);
+        }
+        let front = self.behind.is_none_or(|t| t.elapsed() < GRACE);
+        if front && !focused {
+            ctx.request_repaint_after(GRACE);
+        }
+        self.shared.front.store(front, Ordering::Relaxed);
+    }
+
+    fn front(&self) -> bool {
+        self.shared.front.load(Ordering::Relaxed)
+    }
+
+    fn rail(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.add_space(8.0);
+        for (tab, pic, name) in [(Tab::Capture, icon::CAPTURE, "Capture"), (Tab::Videos, icon::FILM, "Vidéos"), (Tab::Settings, icon::GEAR, "Réglages")] {
+            if rail_button(ui, pic, name, self.tab == tab).clicked() {
+                self.tab = tab;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                if let Some(r) = &self.state.recording {
-                    let (i, color, help) = if r.paused {
-                        (icon::PAUSE, theme::AMBER, "Enregistrement en pause")
-                    } else {
-                        (icon::RECORD, theme::RED_HOVER, "Enregistrement en cours")
-                    };
-                    ui.label(title(with_icon(i, &clock(r.seconds as u64))).color(color)).on_hover_text(help);
-                }
-                if let Some(s) = &self.state.stream {
-                    let (color, text) = match (s.status, s.since) {
-                        (StreamStatus::Live, Some(t)) => (theme::RED_HOVER, format!("DIRECT {}", clock(t.elapsed().as_secs()))),
-                        (StreamStatus::Reconnecting, _) => (theme::AMBER, "Reconnexion…".into()),
-                        _ => (theme::AMBER, "Connexion…".into()),
-                    };
-                    ui.label(title(with_icon(icon::LIVE, &text)).color(color));
-                }
+        }
+        // Ce qui tourne reste visible depuis tous les écrans.
+        let mut running = vec![];
+        if let Some(r) = &self.state.recording {
+            let (pic, color, help) = if r.paused { (icon::PAUSE, theme::AMBER, "Enregistrement en pause") } else { (icon::RECORD, theme::RED_HOVER, "Enregistrement en cours") };
+            running.push((pic, color, clock(r.seconds as u64), help));
+        }
+        if let Some(s) = &self.state.stream {
+            running.push(match (s.status, s.since) {
+                (StreamStatus::Live, Some(t)) => (icon::LIVE, theme::RED_HOVER, clock(t.elapsed().as_secs()), "En direct"),
+                _ => (icon::LIVE, theme::AMBER, "…".into(), "Connexion en cours"),
             });
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            ui.add_space(8.0);
+            for (pic, color, text, help) in running {
+                ui.label(small(text).color(color)).on_hover_text(help);
+                ui.label(title(pic).size(18.0).color(color)).on_hover_text(help);
+                ui.add_space(8.0);
+            }
         });
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
+            if let Some(g) = &self.state.gpu {
+                ui.label(small(&g.name));
+            }
             if let Some(s) = &self.state.source {
                 if let Some((w, h)) = s.size {
                     let hz = s.max_fps.map_or(String::new(), |f| format!(" à {f:.0} Hz"));
@@ -402,8 +524,13 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        *self.shared.painted.lock().unwrap() = Some(Instant::now());
+        if let Some(t) = self.last_frame {
+            std::thread::sleep(FASTEST_FRAME.saturating_sub(t.elapsed()));
+        }
+        self.last_frame = Some(Instant::now());
+        *self.shared.painted.lock().unwrap() = self.last_frame;
         self.state = self.engine.state();
+        self.watch_front(&ctx);
         let wish = *self.shared.wish.lock().unwrap();
         match wish {
             Wish::Show => {
@@ -418,8 +545,8 @@ impl eframe::App for App {
         let (settings, prefs) = (self.draft.clone(), self.prefs.clone());
 
         let bar = |m: i8| egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(m, 0));
-        egui::Panel::top("entête").exact_size(40.0).frame(bar(14)).show(ui, |ui| self.header(ui));
         egui::Panel::bottom("état").exact_size(26.0).frame(bar(12)).show(ui, |ui| self.status(ui));
+        egui::Panel::left("navigation").exact_size(76.0).resizable(false).frame(bar(8)).show(ui, |ui| self.rail(ui));
         if let Some(a) = self.state.alert.clone() {
             let (i, c) = match a.level {
                 Level::Info => (icon::INFO, theme::KEEP_HOVER),
@@ -441,6 +568,9 @@ impl eframe::App for App {
         self.sync(&settings, &ctx);
         if self.prefs != prefs {
             self.prefs.save();
+            if let Some(t) = self.shared.toast.get() {
+                t.enable(self.prefs.toast);
+            }
         }
         // Les durées affichées avancent chaque seconde, même si le moteur n'a rien de neuf.
         if self.state.recording.is_some() || self.state.stream.is_some() {
@@ -457,4 +587,20 @@ fn capitalize(s: &str) -> String {
         s.push('.');
     }
     s
+}
+
+#[cfg(test)]
+#[test]
+fn a_player_is_told_what_a_key_did() {
+    let base = Seen { scene: "Jeu".into(), ..Default::default() };
+    let said = |new: &Seen, old: &Seen| new.since(old).map(|t| t.1);
+    assert_eq!(said(&base, &base), None);
+    let recording = Seen { marks: Some((0, false)), ..base.clone() };
+    assert_eq!(said(&recording, &base).as_deref(), Some("Enregistrement lancé"));
+    assert_eq!(said(&Seen { marks: Some((1, false)), ..base.clone() }, &recording).as_deref(), Some("Repère posé"));
+    assert_eq!(said(&Seen { muted: true, ..recording.clone() }, &recording).as_deref(), Some("Micro coupé"));
+    // Une panne passe avant tout le reste, et n'est dite qu'une fois.
+    let broken = Seen { error: Some("le disque est plein".into()), recording: Some("a.mp4".into()), ..base.clone() };
+    assert_eq!(said(&broken, &recording).as_deref(), Some("Le disque est plein."));
+    assert_eq!(said(&broken, &broken), None);
 }

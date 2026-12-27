@@ -1,10 +1,8 @@
 //! Écran des réglages.
 
-use super::capture::{codec_name, height_name, rate, HEIGHTS, QUALITIES};
 use super::theme::{self, icon};
 use super::widgets::*;
 use super::{system, App};
-use crate::bits::Codec;
 use crate::engine::api::*;
 use eframe::egui::{self, vec2, Button, RichText, Ui};
 use std::path::PathBuf;
@@ -83,40 +81,12 @@ impl App {
             ui.label(small("Ces réglages s'appliqueront au prochain démarrage de la capture."));
         }
         ui.add_space(8.0);
-        ui.label("Qualité des vidéos");
-        for (q, name, help) in QUALITIES {
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut self.draft.quality, q, name);
-                if q == Quality::High {
-                    ui.label(small("Recommandée").color(theme::GREEN));
-                }
-                ui.label(small(help));
-            });
-        }
-        if self.draft.quality == Quality::Custom {
-            ui.horizontal(|ui| {
-                ui.add_space(24.0);
-                rate(ui, &mut self.draft.record_kbps);
-            });
-        }
-        ui.add_space(6.0);
-        ui.separator();
-        setting(ui, "Définition", "Réduire allège les fichiers. L'image n'est jamais agrandie.", |ui| {
-            select(ui, "définition", 150.0, height_name(self.draft.max_height), |ui| {
-                for h in HEIGHTS {
-                    ui.selectable_value(&mut self.draft.max_height, h, height_name(h));
-                }
-            });
+        ui.scope(|ui| {
+            ui.set_max_width(460.0);
+            self.mode_box(ui);
         });
-        let help = match self.draft.codec {
-            Codec::Av1 => "La meilleure image pour la même taille. Demande une Radeon RX 7000 ou plus récente.",
-            Codec::Hevc => "Presque aussi compact que l'AV1, pour les cartes plus anciennes.",
-            Codec::H264 => "Lisible partout, mais les fichiers sont plus gros.",
-        };
-        setting(ui, "Encodeur", help, |ui| segments(ui, &mut self.draft.codec, &Codec::ALL.map(|c| (c, codec_name(c)))));
-        setting(ui, "Images par seconde", "60 suffit pour YouTube et Discord. 120 pour les ralentis.", |ui| {
-            segments(ui, &mut self.draft.fps, &[(30, "30"), (60, "60"), (120, "120")])
-        });
+        ui.add_space(10.0);
+        ui.label(small("Compétitif demande le moins de travail à la carte graphique. AV1 et HEVC donnent des fichiers plus petits que H.264 pour la même image, mais H.264 se lit partout."));
     }
 
     fn sound_settings(&mut self, ui: &mut Ui) {
@@ -224,6 +194,18 @@ impl App {
             }
             ui.add_space(6.0);
         }
+        let help = match &self.state.stream_plan {
+            Some(p) if d.stream_auto => format!("Choisi pour vous : {}.", super::capture::plan_text(p)),
+            _ => "Sillage choisit la taille et le débit selon la plateforme et votre connexion.".into(),
+        };
+        setting(ui, "Réglage automatique", &help, |ui| switch(ui, &mut d.stream_auto, "Réglage automatique"));
+        if d.stream_auto {
+            self.upload_test(ui);
+            if self.draft.service == Service::Twitch {
+                self.stream_test(ui);
+            }
+            return;
+        }
         let help = match d.service {
             Service::Twitch => "6 000 kb/s recommandés, en H.264. Gardez une marge : la moitié de votre débit montant au plus.",
             Service::YouTube => "12 000 kb/s recommandés en 1080p, avec l'encodeur choisi dans Image.",
@@ -236,6 +218,24 @@ impl App {
         }
     }
 
+    fn upload_test(&mut self, ui: &mut Ui) {
+        let up = self.state.upload.clone().unwrap_or_default();
+        let help = "Dix secondes. Envoie des données vides à un serveur public de Cloudflare.";
+        setting(ui, "Mesurer ma connexion", help, |ui| {
+            if ui.add_enabled(!up.running && !self.active(), Button::new("Mesurer")).on_disabled_hover_text("À faire quand rien ne tourne.").clicked() {
+                self.send(Command::TestUpload);
+            }
+            if up.running {
+                waiting(ui);
+            }
+            match &up.error {
+                Some(e) => ui.label(small(e).color(theme::AMBER)),
+                None if up.kbps > 0 => ui.label(title(format!("{:.0} Mb/s en envoi", up.kbps as f32 / 1000.0))),
+                None => ui.label(small("Jamais mesurée")),
+            };
+        });
+    }
+
     fn stream_test(&mut self, ui: &mut Ui) {
         let test = self.state.stream_test.clone();
         let running = test.as_ref().is_some_and(|t| t.running);
@@ -245,7 +245,7 @@ impl App {
                 self.send(Command::TestStream);
             }
             if running {
-                ui.add(egui::Spinner::new().size(14.0));
+                waiting(ui);
             }
         });
         if let Some(t) = test {
@@ -350,6 +350,14 @@ impl App {
         });
         let help = "L'icône près de l'horloge permet de rouvrir la fenêtre ou de quitter. La fenêtre fermée n'utilise ni le processeur ni la carte graphique.";
         setting(ui, "Continuer quand je ferme la fenêtre", help, |ui| switch(ui, &mut self.prefs.background, "Continuer en fond"));
+        let help = if cfg!(windows) {
+            "Un mot en haut de l'écran pendant deux secondes, quand une touche a marché. Rien n'est injecté dans le jeu, et la vidéo ne le montre pas. Invisible en plein écran exclusif."
+        } else {
+            "Un mot affiché par le bureau pendant deux secondes, quand une touche a marché. Rien n'est injecté dans le jeu. Une vidéo de tout l'écran le montre."
+        };
+        setting(ui, "Confirmer en jeu", help, |ui| switch(ui, &mut self.prefs.toast, "Confirmer en jeu"));
+        let help = "Pour surveiller l'image sur un second écran. Cinq images par seconde : la carte graphique travaille un peu plus pendant le jeu.";
+        setting(ui, "Garder l'aperçu pendant le jeu", help, |ui| switch(ui, &mut self.prefs.second_screen, "Garder l'aperçu pendant le jeu"));
         let mut auto = *self.settings.autostart.get_or_insert_with(system::autostart);
         let r = setting(ui, "Lancer Sillage avec ma session", "Il démarre sans ouvrir de fenêtre.", |ui| switch(ui, &mut auto, "Lancer avec la session"));
         if r.changed() {
@@ -380,7 +388,7 @@ impl App {
                 }
             }
             if running {
-                ui.add(egui::Spinner::new().size(14.0));
+                waiting(ui);
             }
             if self.active() {
                 ui.label(small("Arrêtez d'abord l'enregistrement, les clips et le direct."));
