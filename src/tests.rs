@@ -461,3 +461,13 @@ fn light_version_fits() {
     assert_eq!(plan(5.0, 9e6, 720, 30).map(|p| (p.height, p.fps, p.kbps)), Ok((720, 30, 12_000)));
     assert!(plan(3600.0, 9e6, 1080, 60).is_err());
 }
+
+/// Le temps de dessin (partagé avec le jeu) et celui du circuit vidéo sont comptés à part.
+#[cfg(target_os = "linux")]
+#[test]
+fn card_time() {
+    use crate::engine::{platform::engines, video::GpuTime};
+    let text = "drm-driver:\tamdgpu\ndrm-engine-gfx:\t1500000000 ns\ndrm-engine-compute:\t500000000 ns\ndrm-engine-enc:\t250000000 ns\ndrm-memory-vram:\t10 KiB";
+    assert_eq!(engines(text), Some(GpuTime { draw: 2.0, video: 0.25 }));
+    assert_eq!(engines("drm-client-id: 4"), None);
+}

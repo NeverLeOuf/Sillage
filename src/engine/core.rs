@@ -15,7 +15,7 @@ use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, 
 use super::platform::{self, camera, desktop, remote, sound};
 use super::scene::{plain, Stage};
 use super::share_video;
-use super::video::{output_size, preview_size, PREVIEW_FPS, write_png, EncoderSpec, Rate, Shape};
+use super::video::{output_size, preview_size, PREVIEW_FPS, write_png, EncoderSpec, GpuTime, Rate, Shape};
 use super::Engine;
 use crate::bits::Codec;
 use serde::{Deserialize, Serialize};
@@ -51,7 +51,7 @@ pub enum Msg {
     Pressed(Action, bool),
     /// Ordre venu d'un autre lancement de Sillage.
     Remote(String),
-    Checked(SavedSource, Res<()>),
+    Checked(SavedSource, Res<Bench>),
     Sounds(Vec<Device>, Vec<String>),
     Cameras(Vec<Device>),
     CameraLost(String),
@@ -313,7 +313,7 @@ struct Core {
     /// Stream d'essai, que personne ne voit.
     testing: bool,
     /// Dernière mesure : quand, processeur, circuit vidéo, images.
-    usage: Option<(Instant, f64, Option<f64>, u64)>,
+    usage: Option<(Instant, f64, Option<GpuTime>, u64)>,
 }
 
 pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
@@ -776,6 +776,7 @@ impl Core {
                     s.busy = false;
                     if let Some(c) = &mut s.check {
                         c.running = false;
+                        c.bench = r.as_ref().ok().cloned();
                     }
                 });
                 if let Some(s) = &mut self.source {
@@ -783,7 +784,7 @@ impl Core {
                     let _ = save("source.json", s);
                     self.show_preview();
                 }
-                r
+                r.map(|_| ())
             }
         };
         if let Err(e) = r {
@@ -1227,7 +1228,7 @@ impl Core {
     fn check(&mut self) -> Res<()> {
         self.free_source()?;
         let mut source = self.source.clone().unwrap_or(SavedSource { kind: SourceKind::Screen, token: None, name: None });
-        self.edit(|s| (s.busy, s.check) = (true, Some(Check { running: true, lines: vec![] })));
+        self.edit(|s| (s.busy, s.check) = (true, Some(Check { running: true, ..Default::default() })));
         let (state, tx) = (self.state.clone(), self.tx.clone());
         std::thread::spawn(move || {
             let r = check::run(&mut source, |l| {
@@ -1658,14 +1659,15 @@ impl Core {
         if self.usage.is_some_and(|u| u.0.elapsed() < Duration::from_secs(1)) {
             return;
         }
-        let new = (Instant::now(), platform::cpu_seconds(), platform::encoder_seconds(), self.hub.hold().images);
+        let new = (Instant::now(), platform::cpu_seconds(), platform::GPU_TIME_IS_CHEAP.then(platform::gpu_time).flatten(), self.hub.hold().images);
         if let Some(old) = self.usage.replace(new) {
             let span = (new.0 - old.0).as_secs_f64();
             let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
             let share = |a: f64, b: f64| ((b - a) / span * 100.0).max(0.0) as f32;
             let stats = Stats {
                 cpu: share(old.1, new.1) / cores as f32,
-                encoder: old.2.zip(new.2).map(|(a, b)| share(a, b)),
+                encoder: old.2.zip(new.2).map(|(a, b)| share(a.video, b.video)),
+                gpu: old.2.zip(new.2).map(|(a, b)| share(a.draw, b.draw)),
                 fps: ((new.3 - old.3) as f64 / span) as f32,
             };
             self.edit(|s| s.stats = Some(stats));

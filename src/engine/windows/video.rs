@@ -14,7 +14,7 @@ use crate::engine::share_video::Job;
 use super::share::Shared;
 use crate::engine::api::{Preview, PreviewFrame, PreviewImage, Thumbnail};
 use crate::engine::output::Picture;
-use crate::engine::video::{copy, output_size, shrink, EncoderSpec, Info, Rate, Shape, PREVIEW_FPS};
+use crate::engine::video::{copy, output_size, shrink, bench_picture, EncoderSpec, Info, Rate, Shape, BENCH, PREVIEW_FPS};
 use crate::log;
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
@@ -834,15 +834,8 @@ const ARRAY_INDEX: GUID = GUID::from_u128(0x28115527_e7c3_4b66_99d3_4f2ae6b47faf
 /// Décode une vidéo et la réencode, sans que les images quittent la carte. `next` donne les images encodées et leur
 /// date, `out` reçoit le résultat, à cadence constante. Tout se passe sur le fil appelant.
 pub fn transcode(job: &Job, mut next: impl FnMut() -> Option<(i64, Vec<u8>)>, mut out: impl FnMut(Sample)) -> Res<()> {
-    super::com();
     unsafe {
-        let adapter = adapter_for(Target::primary().monitor())?;
-        let (mut dev, mut ctx) = (None, None);
-        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))
-            .ctx("Direct3D 11")?;
-        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.ok_or("Direct3D")?, ctx.ok_or("Direct3D")?);
-        // AMF travaille aussi depuis ses propres fils.
-        let _ = ctx.cast::<ID3D11Multithread>().ctx("Direct3D multifil")?.SetMultithreadProtected(true);
+        let (dev, ctx) = device()?;
         let size = output_size(job.size.0, job.size.1, job.spec.max_height);
         let decoder = Decoder::new(dev.as_raw(), job.codec, job.size.0, job.size.1)?;
         let encoder = Encoder::new(dev.as_raw(), &job.spec, size.0, size.1)?;
@@ -927,4 +920,75 @@ pub fn transcode(job: &Job, mut next: impl FnMut() -> Option<(i64, Vec<u8>)>, mu
         }
         Ok(())
     }
+}
+
+/// Images par seconde que la carte convertit et encode au plus, dans la taille donnée.
+pub fn bench(codec: Codec, (w, h): (u32, u32)) -> Res<f32> {
+    unsafe {
+        let (dev, ctx) = device()?;
+        let pictures = (0..4).map(|n| {
+            let pixels = bench_picture(n, w, h);
+            let d = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            };
+            let from = D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr() as *const _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
+            let mut t = None;
+            dev.CreateTexture2D(&d, Some(&from), Some(&mut t)).ctx("Essai de vitesse")?;
+            t.ok_or_else(|| "texture vide".to_string())
+        });
+        let pictures = pictures.collect::<Res<Vec<ID3D11Texture2D>>>()?;
+        let spec = EncoderSpec { codec, rate: Rate::Quality(21), fps: 60, max_height: None, key_seconds: 2 };
+        let encoder = Encoder::new(dev.as_raw(), &spec, w, h)?;
+        let mut conv = Converter::new(&dev, &ctx, SizeInt32 { Width: w as i32, Height: h as i32 }, (w, h), 60, RING, Turn::ToVideo)?;
+        let (mut sent, mut got) = (0usize, 0usize);
+        let mut start = None;
+        let opened = Instant::now();
+        loop {
+            if opened.elapsed() > BENCH * 4 {
+                return Err("la carte n'a pas suivi l'essai de vitesse".into());
+            }
+            if sent - got < RING - 2 {
+                let slot = sent % RING;
+                conv.run(&pictures[sent % 4], slot)?;
+                while !encoder.submit(conv.outs[slot].0.as_raw(), sent as i64 * 10_000_000 / 60, sent == 0)? {
+                    got += encoder.output()?.is_some_and(|d| !d.is_empty()) as usize;
+                    if opened.elapsed() > BENCH * 4 {
+                        return Err("la carte n'a pas suivi l'essai de vitesse".into());
+                    }
+                }
+                sent += 1;
+                // L'encodeur garde quelques images avant d'en rendre une : on lui en donne assez.
+                if sent - got < 4 {
+                    continue;
+                }
+            }
+            got += encoder.output()?.is_some_and(|d| !d.is_empty()) as usize;
+            match start {
+                None if got >= 5 => start = Some((Instant::now(), got)),
+                Some((t, before)) if t.elapsed() >= BENCH => return Ok((got - before) as f32 / t.elapsed().as_secs_f32()),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Carte de l'écran principal, pour les travaux hors capture.
+unsafe fn device() -> Res<(ID3D11Device, ID3D11DeviceContext)> {
+    super::com();
+    let adapter = adapter_for(Target::primary().monitor())?;
+    let (mut dev, mut ctx) = (None, None);
+    D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))
+        .ctx("Direct3D 11")?;
+    let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.ok_or("Direct3D")?, ctx.ok_or("Direct3D")?);
+    // AMF travaille aussi depuis ses propres fils.
+    let _ = ctx.cast::<ID3D11Multithread>().ctx("Direct3D multifil")?.SetMultithreadProtected(true);
+    Ok((dev, ctx))
 }

@@ -17,7 +17,7 @@ pub mod video;
 
 use super::api::{self, Choice, SourceKind, Thumbnail};
 use super::core::SavedSource;
-use super::video::Shape;
+use super::video::{GpuTime, Shape};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::Once;
@@ -26,6 +26,9 @@ use target::Target;
 use windows::core::w;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
+use windows::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetRawCounterArrayW, PdhOpenQueryW, PDH_RAW_COUNTER_ITEM_W,
+};
 use windows::Win32::System::Console::SetConsoleOutputCP;
 use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentProcess, GetProcessTimes, CREATE_NO_WINDOW};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -126,8 +129,40 @@ pub fn parse_reg(text: &str) -> Option<String> {
     text.lines().find_map(|l| l.split_once("REG_SZ")).map(|(_, v)| v.trim().to_string())
 }
 
-pub fn encoder_seconds() -> Option<f64> {
-    None
+/// Windows fait la liste de tous les programmes à chaque lecture : à réserver à « Tester mon PC ».
+pub const GPU_TIME_IS_CHEAP: bool = false;
+
+/// Temps passé par la carte pour nous, d'après le même compteur que le gestionnaire des tâches.
+pub fn gpu_time() -> Option<GpuTime> {
+    let mine = format!("pid_{}_", std::process::id());
+    let mut t = None::<GpuTime>;
+    unsafe {
+        let mut query = Default::default();
+        if PdhOpenQueryW(None, 0, &mut query) != 0 {
+            return None;
+        }
+        let mut counter = Default::default();
+        let mut buffer: Vec<u64> = vec![];
+        let (mut size, mut count) = (0u32, 0u32);
+        if PdhAddEnglishCounterW(query, w!(r"\GPU Engine(*)\Running Time"), 0, &mut counter) == 0 && PdhCollectQueryData(query) == 0 {
+            // Le premier appel donne la taille, le second remplit.
+            PdhGetRawCounterArrayW(counter, &mut size, &mut count, None);
+            buffer.resize(size as usize / 8 + 1, 0);
+            let items = buffer.as_mut_ptr() as *mut PDH_RAW_COUNTER_ITEM_W;
+            if size > 0 && PdhGetRawCounterArrayW(counter, &mut size, &mut count, Some(items)) == 0 {
+                for i in std::slice::from_raw_parts(items, count as usize) {
+                    let name = i.szName.to_string().unwrap_or_default();
+                    if let Some((_, kind)) = name.strip_prefix(&mine).and_then(|n| n.split_once("engtype_")) {
+                        let t = t.get_or_insert_default();
+                        let s = i.RawValue.FirstValue as f64 / 1e7;
+                        if kind.starts_with("Video") { t.video += s } else { t.draw += s }
+                    }
+                }
+            }
+        }
+        PdhCloseQuery(query);
+    }
+    t
 }
 
 /// La carte qui filmera, et ce qu'elle sait encoder.

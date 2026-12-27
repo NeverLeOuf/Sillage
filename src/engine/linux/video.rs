@@ -688,12 +688,6 @@ pub fn transcode(job: &Job, mut next: impl FnMut() -> Option<(i64, Vec<u8>)>, mu
     let p = gst::Pipeline::new();
     p.add_many(&all).and_then(|_| gst::Element::link_many(&all)).map_err(|_| "export impossible")?;
     let bus = p.bus().ok_or("pipeline sans bus")?;
-    struct Stop(gst::Pipeline);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            let _ = self.0.set_state(gst::State::Null);
-        }
-    }
     let p = Stop(p);
     p.0.set_state(gst::State::Playing).map_err(|_| "votre carte refuse cet export".to_string())?;
     while let Some((at, d)) = next() {
@@ -718,6 +712,90 @@ pub fn transcode(job: &Job, mut next: impl FnMut() -> Option<(i64, Vec<u8>)>, mu
                 return Err("la carte n'a pas pu relire ou réencoder la vidéo".into());
             }
         }
+    }
+}
+
+/// Images par seconde que la carte convertit et encode au plus, dans la taille donnée.
+pub fn bench(codec: Codec, (w, h): (u32, u32)) -> Res<f32> {
+    init()?;
+    let gpu = Gpu::find()?;
+    let bad = "essai de vitesse impossible";
+    let post = || gpu.factory("postproc").and_then(|f| f.create().build().ok()).ok_or(bad);
+    let enc = gpu.factory(encoder_kind(codec)).and_then(|f| f.create().build().ok()).ok_or_else(|| format!("votre carte n'encode pas en {}", codec.name()))?;
+    configure(&enc, &EncoderSpec { codec, rate: Rate::Quality(21), fps: 60, max_height: None, key_seconds: 2 });
+    let memory = if fake() { "video/x-raw" } else { "video/x-raw(memory:VAMemory)" };
+    let nv12 = if fake() { "I420" } else { "NV12" };
+    let size = format!("width={w},height={h},framerate=60/1");
+    let source = |c: &str| -> Res<gst_app::AppSrc> {
+        let c: gst::Caps = c.parse().map_err(|_| bad)?;
+        let s = gst_app::AppSrc::builder().caps(&c).format(gst::Format::Time).block(true).max_bytes(0).build();
+        s.set_property("max-buffers", 4u64);
+        Ok(s)
+    };
+    // Une première chaîne dépose quelques images sur la carte ; la seconde les encode en boucle. Dans la même
+    // pipeline : elles partagent ainsi la même connexion à la carte.
+    let up = source(&format!("video/x-raw,format=BGRx,{size}"))?;
+    let onboard = format!("{memory},format=BGRx,{size}");
+    let there = gst_app::AppSink::builder().caps(&onboard.parse::<gst::Caps>().map_err(|_| bad)?).sync(false).build();
+    let again = source(&onboard)?;
+    let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let c = count.clone();
+    let end = gst_app::AppSink::builder()
+        .sync(false)
+        .callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        )
+        .build();
+    // Chaque chaîne démarre sans attendre l'autre.
+    [&there, &end].iter().for_each(|s| s.set_property("async", false));
+    let first = [up.clone().upcast(), post()?, there.clone().upcast()];
+    let second = [again.clone().upcast(), post()?, caps(&format!("{memory},format={nv12},{size}"))?, enc, end.upcast()];
+    let p = gst::Pipeline::new();
+    for chain in [&first[..], &second[..]] {
+        p.add_many(chain).and_then(|_| gst::Element::link_many(chain)).map_err(|_| bad)?;
+    }
+    let p = Stop(p);
+    p.0.set_state(gst::State::Playing).map_err(|_| bad)?;
+    let wait = gst::ClockTime::from_seconds(3);
+    let mut pictures = vec![];
+    for n in 0..4u32 {
+        let mut b = gst::Buffer::from_mut_slice(crate::engine::video::bench_picture(n, w, h));
+        if let Some(b) = b.get_mut() {
+            b.set_pts(gst::ClockTime::from_mseconds(n as u64 * 16));
+        }
+        up.push_buffer(b).map_err(|_| bad)?;
+        pictures.push(there.try_pull_sample(wait).and_then(|s| s.buffer_owned()).ok_or(bad)?);
+    }
+    let mut start = None;
+    for n in 0u64.. {
+        let mut b = pictures[n as usize % 4].copy();
+        if let Some(b) = b.get_mut() {
+            b.set_pts(gst::ClockTime::from_nseconds(n * 1_000_000_000 / 60));
+        }
+        again.push_buffer(b).map_err(|_| "la carte n'a pas suivi l'essai de vitesse")?;
+        let done = count.load(Ordering::SeqCst);
+        // Les premières images paient la mise en route.
+        match start {
+            None if done >= 5 => start = Some((Instant::now(), done)),
+            Some((t, before)) if t.elapsed() >= crate::engine::video::BENCH => return Ok((done - before) as f32 / t.elapsed().as_secs_f32()),
+            _ => {}
+        }
+    }
+    Err(bad.into())
+}
+
+/// Arrête la pipeline même si l'on sort plus tôt que prévu.
+struct Stop(gst::Pipeline);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        let _ = self.0.set_state(gst::State::Null);
     }
 }
 

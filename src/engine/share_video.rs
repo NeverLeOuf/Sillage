@@ -98,7 +98,7 @@ fn write(v: &mut Video, to: &Path, (start, end): (f64, f64), sound: std::ops::Ra
         v.unit(i).ok().map(|d| (at, d))
     };
     let picture = |s| {
-        let mut put = || -> std::io::Result<()> {
+        let put = || -> std::io::Result<()> {
             out.push(s)?;
             done += 1;
             let until = start + done as f64 / p.fps as f64;

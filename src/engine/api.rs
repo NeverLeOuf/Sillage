@@ -404,6 +404,8 @@ pub struct Stats {
     pub cpu: f32,
     /// Occupation du circuit vidéo de la carte par Sillage, en pourcentage. Linux seulement.
     pub encoder: Option<f32>,
+    /// Occupation du circuit de dessin, celui dont le jeu a besoin, en pourcentage. Linux seulement.
+    pub gpu: Option<f32>,
     /// Images encodées par seconde pour l'enregistrement et les clips. 0 sans eux.
     pub fps: f32,
 }
@@ -412,6 +414,30 @@ pub struct Stats {
 pub struct Check {
     pub running: bool,
     pub lines: Vec<String>,
+    /// Mesures, à la fin de l'essai.
+    pub bench: Option<Bench>,
+}
+
+/// Ce que filmer coûte à la carte, mesuré sur ce PC.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Bench {
+    /// Taille de la vidéo.
+    pub size: (u32, u32),
+    /// `Some(true)` : l'image ne quitte jamais la carte. `Some(false)` : le processeur la recopie. `None` : capture impossible.
+    pub direct: Option<bool>,
+    /// Temps de dessin pris au jeu pour chaque image filmée, en millisecondes. `None` si le pilote ne le dit pas.
+    pub draw_ms: Option<f32>,
+    /// Temps du circuit vidéo pour chaque image. Le jeu ne s'en sert pas.
+    pub video_ms: Option<f32>,
+    /// Images par seconde que la carte peut convertir et encoder au plus, par format.
+    pub max_fps: Vec<(Codec, f32)>,
+}
+
+impl Bench {
+    /// Combien de fois la carte tient cette cadence. Sous 1, elle perd des images.
+    pub fn margin(&self, codec: Codec, fps: u32) -> Option<f32> {
+        self.max_fps.iter().find(|m| m.0 == codec).map(|m| m.1 / fps as f32)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

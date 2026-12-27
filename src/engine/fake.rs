@@ -58,7 +58,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
             s.levels[i] = if live && s.settings.audio[i].enabled { wave * s.settings.audio[i].volume.min(1.0) } else { 0.0 };
         }
         let watch = s.preview;
-        s.stats = (live || s.preview).then_some(Stats { cpu: 0.6, encoder: Some(9.0), fps: s.settings.fps as f32 });
+        s.stats = (live || s.preview).then_some(Stats { cpu: 0.6, encoder: Some(9.0), gpu: Some(1.2), fps: s.settings.fps as f32 });
         drop(s);
         n += 1;
         *images.hold() = watch.then(|| {
@@ -128,7 +128,17 @@ fn apply(s: &mut State, c: Command) {
         Command::Share { path, .. } => s.last_share = Some(path),
         Command::Cut { .. } => s.last_export = Some(folder.join("Clip 2026-12-25 21-47-10 (coupé).mp4")),
         Command::DismissAlert => s.alert = None,
-        Command::Check => s.check = Some(Check { running: false, lines: vec!["6 essais réussis sur 6".into()] }),
+        Command::Check => s.check = Some(Check {
+            running: false,
+            lines: vec!["6 essais réussis sur 6".into()],
+            bench: Some(Bench {
+                size: (1920, 1080),
+                direct: Some(true),
+                draw_ms: Some(0.2),
+                video_ms: Some(1.9),
+                max_fps: vec![(Codec::Av1, 420.0), (Codec::Hevc, 390.0), (Codec::H264, 350.0)],
+            }),
+        }),
         Command::Choose(_) => s.choices = None,
         Command::Quit => {}
     }

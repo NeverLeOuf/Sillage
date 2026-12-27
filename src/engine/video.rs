@@ -34,6 +34,35 @@ pub struct Info {
     pub direct: bool,
 }
 
+/// Temps que la carte a passé pour nous, en secondes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuTime {
+    /// Circuits de dessin et de calcul, partagés avec le jeu.
+    pub draw: f64,
+    /// Circuit vidéo.
+    pub video: f64,
+}
+
+/// Images de l'essai de vitesse : un dégradé et du grain, différents d'une image à l'autre, comme dans un jeu.
+pub fn bench_picture(n: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut seed = n.wrapping_mul(0x9E37_79B9) | 1;
+    let mut d = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let grain = (seed & 15) as u8;
+            let block = (((x + n * 8) / 32 + y / 32) % 4 * 40) as u8;
+            d.extend([(x * 200 / w) as u8 + grain, (y * 200 / h) as u8 + grain, block + grain, 255]);
+        }
+    }
+    d
+}
+
+/// Durée de l'essai de vitesse d'un format.
+pub const BENCH: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// Taille de la vidéo : celle de la source, ou réduite à `max` lignes. Dimensions paires.
 pub fn output_size(w: u32, h: u32, max: Option<u32>) -> (u32, u32) {
     match max {

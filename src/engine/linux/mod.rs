@@ -13,7 +13,7 @@ pub mod video;
 use super::api::{self, Choice, SourceKind, Thumbnail};
 use crate::bits::Codec;
 use super::core::SavedSource;
-use super::video::Shape;
+use super::video::{GpuTime, Shape};
 use portal::Portal;
 pub use portal::{shortcuts, Keys, Shortcuts};
 
@@ -62,21 +62,37 @@ pub fn cpu_seconds() -> f64 {
     (f.get(11).unwrap_or(&0.0) + f.get(12).unwrap_or(&0.0)) / unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64
 }
 
-/// Temps passé par le circuit vidéo de la carte pour nous, en secondes. `None` si le pilote ne le dit pas.
-pub fn encoder_seconds() -> Option<f64> {
+/// Lire ce temps est immédiat sous Linux.
+pub const GPU_TIME_IS_CHEAP: bool = true;
+
+/// Temps passé par la carte pour nous. `None` si le pilote ne le dit pas.
+pub fn gpu_time() -> Option<GpuTime> {
     let mut seen = std::collections::BTreeMap::new();
     for f in std::fs::read_dir("/proc/self/fdinfo").ok()?.flatten() {
         let Ok(text) = std::fs::read_to_string(f.path()) else { continue };
-        let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string());
         // Plusieurs descripteurs peuvent désigner le même client.
-        let Some(client) = get("drm-client-id:") else { continue };
-        // Les cartes récentes n'ont qu'un compteur pour encoder et décoder.
-        let ns = |v: String| v.split_whitespace().next().and_then(|n| n.parse::<u64>().ok());
-        if let Some(n) = get("drm-engine-enc:").and_then(ns) {
-            seen.insert(client, n);
+        let Some(client) = text.lines().find_map(|l| l.strip_prefix("drm-client-id:")) else { continue };
+        if let Some(t) = engines(&text) {
+            seen.insert(client.trim().to_string(), t);
         }
     }
-    (!seen.is_empty()).then(|| seen.values().sum::<u64>() as f64 / 1e9)
+    let sum = |a: GpuTime, b: &GpuTime| GpuTime { draw: a.draw + b.draw, video: a.video + b.video };
+    (!seen.is_empty()).then(|| seen.values().fold(GpuTime::default(), sum))
+}
+
+/// Lignes « drm-engine-gfx: 1234 ns ». Les cartes récentes n'ont qu'un compteur pour encoder et décoder.
+pub fn engines(text: &str) -> Option<GpuTime> {
+    let mut t = None::<GpuTime>;
+    for (name, value) in text.lines().filter_map(|l| l.strip_prefix("drm-engine-")?.split_once(':')) {
+        let Some(s) = value.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()).map(|n| n as f64 / 1e9) else { continue };
+        let t = t.get_or_insert_default();
+        match name {
+            "gfx" | "compute" => t.draw += s,
+            n if n.starts_with("enc") || n.starts_with("dec") => t.video += s,
+            _ => {}
+        }
+    }
+    t
 }
 
 /// Ce qu'il faut savoir du PC pour comprendre un échec.
