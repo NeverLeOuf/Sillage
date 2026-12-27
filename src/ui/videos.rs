@@ -1,5 +1,6 @@
 //! Bibliothèque : les vidéos et les clips du dossier de Sillage.
 
+use super::player::{Viewer, DISCORD_MB};
 use super::theme::{self, icon};
 use super::widgets::*;
 use super::{system, thumbs, App};
@@ -14,13 +15,18 @@ use std::time::{Duration, SystemTime};
 pub struct Videos {
     list: Vec<Video>,
     /// Dossier et dernières vidéos au moment de la lecture : s'ils changent, on relit.
-    read_for: Option<[Option<PathBuf>; 4]>,
+    read_for: Option<[Option<PathBuf>; 5]>,
     reading: Option<mpsc::Receiver<Vec<Video>>>,
     search: String,
     filter: Filter,
     renaming: Option<(PathBuf, String)>,
     deleting: Option<PathBuf>,
-    cutting: Option<Cutting>,
+    /// Vidéo ouverte dans le lecteur, à la place de la liste.
+    pub open: Option<Viewer>,
+    /// Dernière version légère et dernier passage gardé déjà vus.
+    pub seen: [Option<PathBuf>; 2],
+    /// Fichier tout juste écrit, annoncé jusqu'à ce qu'on ferme le message. Vrai : pour Discord.
+    pub written: Option<(bool, PathBuf)>,
     error: Option<String>,
 }
 
@@ -48,15 +54,6 @@ enum Image {
     Unread,
     None,
     Ready(egui::TextureHandle),
-}
-
-/// Vidéo en train d'être coupée, et bornes gardées, en secondes.
-struct Cutting {
-    path: PathBuf,
-    length: f32,
-    keep: [f32; 2],
-    /// Borne tirée à la souris.
-    held: Option<usize>,
 }
 
 /// Durée écrite dans l'en-tête `mvhd`, sans lire le reste du fichier.
@@ -136,17 +133,21 @@ fn valid(name: &str) -> bool {
 }
 
 enum Act {
+    Watch(PathBuf, String),
+    /// Avec un autre programme.
     Open(PathBuf),
+    /// Version légère de toute la vidéo.
+    Share(PathBuf, f32),
     Reveal(PathBuf),
     Rename(PathBuf, String),
     Delete(PathBuf),
-    Cut(PathBuf, f32),
 }
 
 impl App {
     fn load_videos(&mut self, ctx: &egui::Context) {
         let folder = self.folder();
-        let now = [Some(folder.clone()), self.state.last_clip.clone(), self.state.last_recording.clone(), self.state.last_export.clone()];
+        let s = &self.state;
+        let now = [Some(folder.clone()), s.last_clip.clone(), s.last_recording.clone(), s.last_export.clone(), s.last_share.clone()];
         let v = &mut self.videos;
         if let Some(list) = v.reading.as_ref().and_then(|r| r.try_recv().ok()) {
             (v.list, v.reading) = (list, None);
@@ -166,6 +167,9 @@ impl App {
     pub fn videos_tab(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.load_videos(&ctx);
+        if self.videos.open.is_some() {
+            return self.viewer(ui);
+        }
         let tool = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 0));
         egui::Panel::top("outils").exact_size(48.0).show_separator_line(false).frame(tool).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
@@ -184,6 +188,7 @@ impl App {
                 });
             });
         });
+        self.share_line(ui);
         if let Some(e) = self.videos.error.clone() {
             let closed = egui::Panel::top("erreur").frame(egui::Frame::new()).show(ui, |ui| banner(ui, icon::WARNING, theme::AMBER, &e)).inner;
             if closed {
@@ -193,6 +198,7 @@ impl App {
         let mut act = None;
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| {
             let v = &mut self.videos;
+            let can_share = self.state.share.is_none();
             let words = v.search.to_lowercase();
             let shown: Vec<usize> = (0..v.list.len())
                 .filter(|&i| {
@@ -221,7 +227,7 @@ impl App {
                         ui.spacing_mut().item_spacing.x = space;
                         ui.add_space(margin);
                         for &i in shown.iter().skip(row * columns).take(columns) {
-                            act = show_card(ui, &mut v.list[i], vec2(card, height)).or(act.take());
+                            act = show_card(ui, &mut v.list[i], vec2(card, height), can_share).or(act.take());
                         }
                     });
                 }
@@ -232,10 +238,10 @@ impl App {
             Some(Act::Reveal(p)) => system::reveal(&p),
             Some(Act::Rename(p, n)) => self.videos.renaming = Some((p, n)),
             Some(Act::Delete(p)) => self.videos.deleting = Some(p),
-            Some(Act::Cut(path, length)) => self.videos.cutting = Some(Cutting { path, length, keep: [0.0, length], held: None }),
+            Some(Act::Watch(p, name)) => self.videos.open = Some(Viewer::open(&ctx, p, name, self.prefs.volume)),
+            Some(Act::Share(path, end)) => self.send(Command::Share { path, start: 0.0, end, max_mb: DISCORD_MB }),
             None => {}
         }
-        self.cut_box(&ctx);
         self.rename_box(&ctx);
         self.delete_box(&ctx);
     }
@@ -273,46 +279,6 @@ impl App {
         }
     }
 
-    fn cut_box(&mut self, ctx: &egui::Context) {
-        let Some(mut c) = self.videos.cutting.take() else { return };
-        let mut done = false;
-        let modal = dialog(egui::Id::unique("couper")).show(ctx, |ui| {
-            ui.set_width(520.0);
-            ui.label(RichText::new("Garder un passage").heading());
-            ui.horizontal(|ui| {
-                ui.label(dim("Repérez les temps dans votre lecteur."));
-                if ui.link("Lire la vidéo").clicked() {
-                    system::open(&c.path);
-                }
-            });
-            ui.add_space(6.0);
-            cut_bar(ui, &mut c);
-            ui.horizontal(|ui| {
-                let [from, to] = &mut c.keep;
-                ui.label("De");
-                ui.add(time(from).range(0.0..=(*to - 1.0).max(0.0)));
-                ui.label("à");
-                ui.add(time(to).range((*from + 1.0).min(c.length)..=c.length));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(title(format!("Durée {}", clock((*to - *from).round() as u64)))));
-            });
-            ui.label(small("Sans perte de qualité, dans un nouveau fichier. L'original reste. Le début peut reculer de 2 secondes au plus."));
-            ui.add_space(6.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let whole = c.keep == [0.0, c.length];
-                ui.add_enabled_ui(!whole && !self.state.exporting, |ui| {
-                    done = strong(ui, with_icon(icon::CUT, "Garder ce passage"), theme::KEEP, theme::KEEP_HOVER, vec2(160.0, 28.0)).clicked();
-                });
-                ui.button("Annuler").clicked()
-            })
-            .inner
-        });
-        if done {
-            self.send(Command::Cut { path: c.path, start: c.keep[0], end: c.keep[1] });
-        } else if !modal.inner && !modal.should_close() {
-            self.videos.cutting = Some(c);
-        }
-    }
-
     fn delete_box(&mut self, ctx: &egui::Context) {
         let Some(path) = self.videos.deleting.take() else { return };
         let mut sure = false;
@@ -341,38 +307,7 @@ impl App {
     }
 }
 
-/// Champ de temps, montré et tapé comme « 1:05 ».
-fn time(v: &mut f32) -> egui::DragValue<'_> {
-    egui::DragValue::new(v).speed(0.1).custom_formatter(|n, _| clock(n.round() as u64)).custom_parser(parse_time)
-}
-
-/// Lit « 65 », « 1:05 » ou « 1:02:03 ».
-fn parse_time(text: &str) -> Option<f64> {
-    text.split(':').try_fold(0.0, |t, part| Some(t * 60.0 + part.trim().replace(',', ".").parse::<f64>().ok()?))
-}
-
-fn cut_bar(ui: &mut Ui, c: &mut Cutting) {
-    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click_and_drag());
-    let length = c.length.max(0.1);
-    let x = |t: f32| rect.left() + rect.width() * t / length;
-    if let Some(p) = r.interact_pointer_pos() {
-        let t = ((p.x - rect.left()) / rect.width() * length).clamp(0.0, length);
-        let near = if (t - c.keep[0]).abs() <= (t - c.keep[1]).abs() { 0 } else { 1 };
-        let held = *c.held.get_or_insert(near);
-        c.keep[held] = if held == 0 { t.min(c.keep[1] - 1.0).max(0.0) } else { t.max(c.keep[0] + 1.0).min(length) };
-    } else {
-        c.held = None;
-    }
-    let r = r.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-    let p = ui.painter();
-    p.rect(rect, 3, theme::FIELD, Stroke::new(1.0, if r.has_focus() { theme::TEXT } else { theme::LINE }), StrokeKind::Inside);
-    p.rect_filled(Rect::from_x_y_ranges(x(c.keep[0])..=x(c.keep[1]), rect.y_range()), 0, theme::KEPT);
-    for t in c.keep {
-        p.rect_filled(Rect::from_center_size(egui::pos2(x(t).clamp(rect.left() + 2.0, rect.right() - 2.0), rect.center().y), vec2(4.0, rect.height())), 2, Color32::WHITE);
-    }
-}
-
-fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2) -> Option<Act> {
+fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2, can_share: bool) -> Option<Act> {
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     if !ui.is_rect_visible(rect) {
         return None;
@@ -424,9 +359,9 @@ fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2) -> Option<Act> {
             if icon_button(ui, icon::PENCIL, color, "Renommer").clicked() {
                 act = Some(Act::Rename(v.path.clone(), v.name.clone()));
             }
-            if let Some(s) = v.seconds.filter(|s| *s > 2.0) {
-                if icon_button(ui, icon::CUT, color, "Garder un passage").clicked() {
-                    act = Some(Act::Cut(v.path.clone(), s as f32));
+            if let Some(s) = v.seconds.filter(|_| can_share) {
+                if icon_button(ui, icon::DISCORD, color, "Version légère, moins de 10 Mo, pour Discord").clicked() {
+                    act = Some(Act::Share(v.path.clone(), s as f32));
                 }
             }
             ui.vertical(|ui| {
@@ -437,13 +372,16 @@ fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2) -> Option<Act> {
         });
     });
     r.context_menu(|ui| {
-        if ui.button(with_icon(icon::PLAY, "Lire")).clicked() {
-            act = Some(Act::Open(v.path.clone()));
+        if ui.button(with_icon(icon::PLAY, "Lire et couper")).clicked() {
+            act = Some(Act::Watch(v.path.clone(), v.name.clone()));
         }
-        if let Some(s) = v.seconds.filter(|s| *s > 2.0) {
-            if ui.button(with_icon(icon::CUT, "Garder un passage…")).clicked() {
-                act = Some(Act::Cut(v.path.clone(), s as f32));
+        if let Some(s) = v.seconds.filter(|_| can_share) {
+            if ui.button(with_icon(icon::DISCORD, "Version légère pour Discord")).clicked() {
+                act = Some(Act::Share(v.path.clone(), s as f32));
             }
+        }
+        if ui.button(with_icon(icon::FILM, "Ouvrir avec un autre lecteur")).clicked() {
+            act = Some(Act::Open(v.path.clone()));
         }
         if ui.button(with_icon(icon::FOLDER, "Montrer dans le dossier")).clicked() {
             act = Some(Act::Reveal(v.path.clone()));
@@ -456,7 +394,7 @@ fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2) -> Option<Act> {
         }
     });
     if r.clicked() {
-        act = Some(Act::Open(v.path.clone()));
+        act = Some(Act::Watch(v.path.clone(), v.name.clone()));
     }
     act
 }
@@ -481,14 +419,6 @@ mod tests {
         std::fs::write(&path, b"\0\0\0\x02moov").unwrap();
         assert_eq!(duration(&path), None);
         std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn reads_typed_times() {
-        assert_eq!(parse_time("65"), Some(65.0));
-        assert_eq!(parse_time("1:05"), Some(65.0));
-        assert_eq!(parse_time("1:02:03"), Some(3723.0));
-        assert_eq!(parse_time("bientôt"), None);
     }
 
     #[test]

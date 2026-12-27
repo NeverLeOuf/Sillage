@@ -5,6 +5,7 @@
 
 mod capture;
 mod gpu;
+mod player;
 mod scenes;
 mod settings;
 mod system;
@@ -42,11 +43,13 @@ struct Prefs {
     second_screen: bool,
     /// Confirmer en jeu, par-dessus tout le reste, ce qu'une touche vient de faire.
     toast: bool,
+    /// Volume du lecteur, de 0 à 1.
+    volume: f32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { preview: true, background: true, replay_at_start: false, keep: 30, second_screen: false, toast: true }
+        Prefs { preview: true, background: true, replay_at_start: false, keep: 30, second_screen: false, toast: true, volume: 0.8 }
     }
 }
 
@@ -557,6 +560,11 @@ impl eframe::App for App {
         self.ask_preview(&ctx);
         self.receive_preview(&ctx, window);
         let (settings, prefs) = (self.draft.clone(), self.prefs.clone());
+
+        // Le lecteur ne tourne que sous les yeux : derrière un jeu ou un autre écran de Sillage, il se met en pause.
+        if self.tab != Tab::Videos || !self.front() {
+            self.videos.hush();
+        }
 
         let bar = |m: i8| egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(m, 0));
         egui::Panel::bottom("état").exact_size(26.0).frame(bar(12)).show(ui, |ui| self.status(ui));

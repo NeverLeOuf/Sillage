@@ -22,7 +22,7 @@ pub struct Job {
 }
 
 /// Débit, hauteur et cadence qui tiennent dans la taille.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub kbps: u32,
     pub height: u32,
@@ -41,6 +41,14 @@ pub fn plan(seconds: f64, room: f64, height: u32, fps: u32) -> Result<Plan, Stri
     }
     let step = LADDER.iter().find(|l| kbps >= l.2).unwrap_or(&LADDER[5]);
     Ok(Plan { kbps, height: step.0.min(height), fps: step.1.min(fps) })
+}
+
+/// Ce que donnerait l'export d'un passage en `max` octets.
+pub fn forecast(v: &Video, start: f64, end: f64, max: f64) -> Result<Plan, String> {
+    let sound = v.sound(0, start, end);
+    // Le reste : tables du MP4, une vingtaine d'octets par image et par bloc de son.
+    let fixed = v.sound_bytes(0, sound.clone()) as f64 + sound.len() as f64 * 20.0 + (end - start) * 60.0 * 24.0 + 4000.0;
+    plan(end - start, max - fixed, v.size.1, v.fps)
 }
 
 /// `max_mb` : millions d'octets. `progress` reçoit l'avancement, de 0 à 1.
@@ -64,11 +72,9 @@ fn attempts(from: &Path, to: &Path, start: f32, end: f32, max: f64, progress: im
         return Err("la fin du passage doit suivre le début".into());
     }
     let sound = v.sound(0, start, end);
-    // Le reste : tables du MP4, une vingtaine d'octets par image et par bloc de son.
-    let fixed = v.sound_bytes(0, sound.clone()) as f64 + sound.len() as f64 * 20.0 + (end - start) * 60.0 * 24.0 + 4000.0;
     let mut share = 0.96;
     for _ in 0..3 {
-        let p = plan(end - start, max * share - fixed, v.size.1, v.fps)?;
+        let p = forecast(&v, start, end, max * share)?;
         crate::log_line(&format!("export : {p:?}"));
         write(&mut v, to, (start, end), sound.clone(), &p, &progress)?;
         let size = std::fs::metadata(to).map_err(io)?.len() as f64;

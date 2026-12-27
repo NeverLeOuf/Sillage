@@ -17,6 +17,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let shared = state.clone();
     let preview: Arc<Mutex<Option<Arc<PreviewFrame>>>> = Default::default();
     let (images, mut n) = (preview.clone(), 0);
+    let mut shared_before = false;
     std::thread::spawn(move || loop {
         let cmd = rx.recv_timeout(Duration::from_millis(33));
         if matches!(cmd, Err(mpsc::RecvTimeoutError::Disconnected)) {
@@ -24,6 +25,21 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
         }
         let mut s = shared.hold();
         let asked = cmd.is_ok();
+        // Une version légère se fait pour de vrai, si ce PC sait décoder la vidéo.
+        if let Ok(Msg::User(Command::Share { path, start, end, max_mb })) = &cmd {
+            s.share = Some(0.0);
+            let (shared, path, start, end, max) = (shared.clone(), path.clone(), *start, *end, *max_mb);
+            std::thread::spawn(move || {
+                let to = path.with_file_name(format!("{} (léger).mp4", path.file_stem().unwrap_or_default().to_string_lossy()));
+                let r = super::share_video::run(&path, &to, start, end, max, |p| shared.hold().share = Some(p));
+                let mut s = shared.hold();
+                s.share = None;
+                match r {
+                    Ok(()) => s.last_share = Some(to),
+                    Err(text) => s.alert = Some(Alert { level: Level::Error, text }),
+                }
+            });
+        }
         if let Ok(Msg::User(c)) = cmd {
             apply(&mut s, c);
         }
@@ -58,6 +74,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
             s.levels[i] = if live && s.settings.audio[i].enabled { wave * s.settings.audio[i].volume.min(1.0) } else { 0.0 };
         }
         let watch = s.preview;
+        let sharing = std::mem::replace(&mut shared_before, s.share.is_some()) || s.share.is_some();
         s.stats = (live || s.preview).then_some(Stats { cpu: 0.6, encoder: Some(9.0), gpu: Some(1.2), fps: s.settings.fps as f32 });
         drop(s);
         n += 1;
@@ -65,7 +82,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
             let t = picture(n);
             Arc::new(PreviewFrame { width: t.width, height: t.height, image: PreviewImage::Cpu(Arc::new(t)) })
         });
-        if live || asked || watch {
+        if live || asked || watch || sharing {
             on_change();
         }
     });
@@ -124,7 +141,7 @@ fn apply(s: &mut State, c: Command) {
         Command::SetScene(n) => s.settings.scene = n.min(s.settings.scenes.len().saturating_sub(1)),
         Command::ListCameras => s.cameras = vec![Device { id: "webcam".into(), name: "Webcam HD".into() }],
         Command::TestStream => s.stream_test = Some(StreamTest { running: false, kbps: s.settings.stream_kbps, dropped: 0, ok: true }),
-        Command::Share { path, .. } => s.last_share = Some(path),
+        Command::Share { .. } => {}
         Command::Cut { .. } => s.last_export = Some(folder.join("Clip 2026-12-25 21-47-10 (coupé).mp4")),
         Command::DismissAlert => s.alert = None,
         Command::Check => s.check = Some(Check {

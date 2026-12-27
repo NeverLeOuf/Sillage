@@ -7,6 +7,7 @@ pub mod camera;
 mod amf_sys;
 pub mod desktop;
 pub mod disk;
+pub mod play;
 pub mod compose;
 mod keys;
 pub mod remote;

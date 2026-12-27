@@ -120,7 +120,7 @@ fn audio_video_sync() {
 }
 
 /// Écrit une vidéo avec un bip à 1,000 s, puis un clip tiré des mêmes images.
-fn write_sync_videos(full: &str, clip: &str) {
+pub fn write_sync_videos(full: &str, clip: &str) {
     use crate::engine::{api::*, audio::*, output::*};
     use std::sync::Arc;
     let dir = std::env::var("STREAMS").unwrap_or("/tmp/s".into());

@@ -9,6 +9,7 @@ mod fake;
 pub mod live;
 pub mod modes;
 pub mod output;
+pub mod play;
 pub mod scene;
 pub mod share_video;
 pub mod video;

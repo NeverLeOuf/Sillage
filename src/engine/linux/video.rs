@@ -48,7 +48,7 @@ pub fn init() -> Res<()> {
 }
 
 /// Essais sans carte AMD, absents de la version livrée.
-fn fake() -> bool {
+pub(super) fn fake() -> bool {
     cfg!(debug_assertions) && std::env::var_os("FAUSSE_CARTE").is_some()
 }
 
@@ -86,7 +86,7 @@ impl Gpu {
     }
 
     /// GStreamer nomme la première carte « vaXXX » et les suivantes « varenderD129XXX ».
-    fn factory(&self, kind: &str) -> Option<gst::ElementFactory> {
+    pub(super) fn factory(&self, kind: &str) -> Option<gst::ElementFactory> {
         if fake() {
             let e = match kind {
                 "postproc" => "videoconvertscale",
@@ -283,11 +283,11 @@ pub struct Branch {
     main: gst::Element,
 }
 
-fn make(name: &str) -> Res<gst::Element> {
+pub(super) fn make(name: &str) -> Res<gst::Element> {
     gst::ElementFactory::make(name).build().map_err(|_| format!("composant manquant : {name}"))
 }
 
-fn caps(text: &str) -> Res<gst::Element> {
+pub(super) fn caps(text: &str) -> Res<gst::Element> {
     let c: gst::Caps = text.parse().map_err(|_| format!("format invalide : {text}"))?;
     let e = make("capsfilter")?;
     e.set_property("caps", c);
@@ -853,7 +853,7 @@ fn configure(e: &gst::Element, s: &EncoderSpec) {
 }
 
 /// Donne accès aux pixels RGBA d'une image : données, largeur, hauteur, octets par ligne.
-fn pixels<T>(s: &gst::Sample, f: impl FnOnce(&[u8], usize, usize, usize) -> T) -> Option<T> {
+pub(super) fn pixels<T>(s: &gst::Sample, f: impl FnOnce(&[u8], usize, usize, usize) -> T) -> Option<T> {
     let info = gst_video::VideoInfo::from_caps(s.caps()?).ok()?;
     let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(s.buffer()?, &info).ok()?;
     let stride = frame.plane_stride()[0] as usize;

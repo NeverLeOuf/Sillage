@@ -228,6 +228,17 @@ impl Video {
         at(from)..at(to)
     }
 
+    /// Configuration AAC d'une piste, pour un décodeur.
+    pub fn sound_config(&self, track: usize) -> Option<&[u8]> {
+        self.sounds.get(track).map(|a| &a.config[0][..])
+    }
+
+    /// Un bloc AAC de 1024 échantillons, et son instant.
+    pub fn sound_block(&mut self, track: usize, i: usize) -> std::io::Result<(f64, Vec<u8>)> {
+        let b = self.sounds[track].samples[i];
+        Ok((self.sound_date(track, i), read(&mut self.file, b.0, b.1)?))
+    }
+
     pub fn sound_bytes(&self, track: usize, blocks: std::ops::Range<usize>) -> u64 {
         self.sounds.get(track).map_or(0, |a| a.samples[blocks].iter().map(|b| b.1 as u64).sum())
     }

@@ -66,7 +66,7 @@ unsafe fn adapter_for(monitor: HMONITOR) -> Res<IDXGIAdapter1> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Turn {
+pub(super) enum Turn {
     /// L'image de l'écran devient de la vidéo NV12.
     ToVideo,
     /// Une image NV12 redevient du RVB, pour l'aperçu.
@@ -77,19 +77,19 @@ enum Turn {
     Shrink,
 }
 
-struct Converter {
+pub(super) struct Converter {
     ctx: ID3D11VideoContext,
     dev: ID3D11VideoDevice,
     proc_: ID3D11VideoProcessor,
     list: ID3D11VideoProcessorEnumerator,
-    outs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    pub(super) outs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     ins: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
     size: (u32, u32),
 }
 
 impl Converter {
     /// `count` images de sortie.
-    unsafe fn new(d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, src: SizeInt32, (w, h): (u32, u32), fps: u32, count: usize, turn: Turn) -> Res<Self> {
+    pub(super) unsafe fn new(d3d: &ID3D11Device, ctx: &ID3D11DeviceContext, src: SizeInt32, (w, h): (u32, u32), fps: u32, count: usize, turn: Turn) -> Res<Self> {
         let dev: ID3D11VideoDevice = d3d.cast().ctx("ID3D11VideoDevice")?;
         let ctx: ID3D11VideoContext = ctx.cast().ctx("ID3D11VideoContext")?;
         let rate = DXGI_RATIONAL { Numerator: fps, Denominator: 1 };
@@ -165,7 +165,7 @@ impl Converter {
     }
 
     /// `slice` : place de l'image si la texture en contient plusieurs, comme celles d'un décodeur.
-    unsafe fn run_slice(&mut self, src: &ID3D11Texture2D, slice: u32, slot: usize) -> Res<()> {
+    pub(super) unsafe fn run_slice(&mut self, src: &ID3D11Texture2D, slice: u32, slot: usize) -> Res<()> {
         let key = (src.as_raw() as usize, slice);
         if !self.ins.contains_key(&key) {
             if self.ins.len() >= RING + 2 {
@@ -831,6 +831,13 @@ pub fn card() -> Res<(String, Vec<Codec>)> {
 /// Place d'une image dans la texture du décodeur, notée par AMF sur la texture.
 const ARRAY_INDEX: GUID = GUID::from_u128(0x28115527_e7c3_4b66_99d3_4f2ae6b47faf);
 
+/// À quelle place de sa texture se trouve une image décodée.
+pub(super) unsafe fn slice_of(texture: &ID3D11Texture2D) -> u32 {
+    let (mut slice, mut n) = (0u32, 4u32);
+    let r = texture.GetPrivateData(&ARRAY_INDEX, &mut n, Some(&mut slice as *mut _ as *mut _));
+    if r.is_ok() { slice } else { 0 }
+}
+
 /// Décode une vidéo et la réencode, sans que les images quittent la carte. `next` donne les images encodées et leur
 /// date, `out` reçoit le résultat, à cadence constante. Tout se passe sur le fil appelant.
 pub fn transcode(job: &Job, mut next: impl FnMut() -> Option<(i64, Vec<u8>)>, mut out: impl FnMut(Sample)) -> Res<()> {
@@ -878,10 +885,7 @@ pub fn transcode(job: &Job, mut next: impl FnMut() -> Option<(i64, Vec<u8>)>, mu
                     let at = image.pts() * 100;
                     let raw = image.texture();
                     let texture = ID3D11Texture2D::from_raw_borrowed(&raw).ok_or("image décodée vide")?;
-                    let (mut slice, mut n) = (0u32, 4u32);
-                    if texture.GetPrivateData(&ARRAY_INDEX, &mut n, Some(&mut slice as *mut _ as *mut _)).is_err() {
-                        slice = 0;
-                    }
+                    let slice = slice_of(texture);
                     // Cadence constante : une image de trop est sautée, une image qui manque est répétée.
                     while at + 1_000_000 >= job.from && job.from + sent * step <= at + 1_000_000 {
                         while sent - got >= room {
@@ -981,7 +985,7 @@ pub fn bench(codec: Codec, (w, h): (u32, u32)) -> Res<f32> {
 }
 
 /// Carte de l'écran principal, pour les travaux hors capture.
-unsafe fn device() -> Res<(ID3D11Device, ID3D11DeviceContext)> {
+pub(super) unsafe fn device() -> Res<(ID3D11Device, ID3D11DeviceContext)> {
     super::com();
     let adapter = adapter_for(Target::primary().monitor())?;
     let (mut dev, mut ctx) = (None, None);

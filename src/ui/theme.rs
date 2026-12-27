@@ -70,6 +70,9 @@ pub mod icon {
     pub const CLAPPER: &str = "\u{E8C2}";
     pub const SLIDERS: &str = "\u{E434}";
     pub const GEAR: &str = "\u{E272}";
+    pub const LEFT: &str = "\u{E138}";
+    pub const RIGHT: &str = "\u{E13A}";
+    pub const DISCORD: &str = "\u{E61A}";
     pub const CAPTURE: &str = "\u{E58C}";
 }
 
