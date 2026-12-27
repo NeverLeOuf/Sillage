@@ -199,6 +199,11 @@ impl Video {
         Ok(Video { codec, size: v.size, fps: ((v.scale + step / 2) / step).max(1), seconds: t as f64 / scale, shots, headers: v.config, sounds, file })
     }
 
+    /// Débit moyen de l'image.
+    pub fn kbps(&self) -> u32 {
+        (self.shots.iter().map(|s| s.size as f64).sum::<f64>() * 8.0 / 1000.0 / self.seconds.max(0.1)) as u32
+    }
+
     /// Image clé à partir de laquelle décoder pour montrer l'instant `at`.
     pub fn key_before(&self, at: f64) -> usize {
         self.shots.iter().rposition(|s| s.key && s.at <= at + 0.001).unwrap_or(0)

@@ -48,7 +48,10 @@ pub fn forecast(v: &Video, start: f64, end: f64, max: f64) -> Result<Plan, Strin
     let sound = v.sound(0, start, end);
     // Le reste : tables du MP4, une vingtaine d'octets par image et par bloc de son.
     let fixed = v.sound_bytes(0, sound.clone()) as f64 + sound.len() as f64 * 20.0 + (end - start) * 60.0 * 24.0 + 4000.0;
-    plan(end - start, max - fixed, v.size.1, v.fps)
+    let mut p = plan(end - start, max - fixed, v.size.1, v.fps)?;
+    // Réencoder avec beaucoup plus de débit que l'original n'ajoute que du poids.
+    p.kbps = p.kbps.min((v.kbps() * 2).max(1500));
+    Ok(p)
 }
 
 /// `max_mb` : millions d'octets. `progress` reçoit l'avancement, de 0 à 1.
