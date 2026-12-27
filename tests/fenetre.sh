@@ -9,7 +9,7 @@ sleep 5
 s() { import -window root /tmp/u$1.png; }
 c() { xdotool mousemove $1 $2; sleep 0.3; xdotool click 1; }
 xdotool windowfocus "$(xdotool search --name '^Sillage$' | tail -1)"
-c 390 380; sleep 4; s 1
+c 370 349; sleep 4; s 1
 # L'alerte « image copiée » décale tout : on la ferme.
 c 1167 19; sleep 1
 c 1040 90; sleep 1; c 1047 34; sleep 4; s 2; c 1000 34; sleep 2
