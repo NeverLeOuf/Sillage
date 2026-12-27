@@ -16,13 +16,32 @@ jobs:
           sudo apt-get update && sudo apt-get install -y ffmpeg gcc-mingw-w64-x86-64 clang \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev
       - run: rustup target add x86_64-pc-windows-gnu
+      # Aucun avertissement accepté, sur les deux systèmes.
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
       - run: tests/flux.sh
       - run: cargo test --locked
       - uses: actions/upload-artifact@v4
         with:
           name: flux
           path: /tmp/s/a.h264
-      - run: cargo check --locked --tests --target x86_64-pc-windows-gnu
+      # Le même programme que dans la release, à lancer sur un vrai Windows.
+      - run: cargo build --locked --release --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: programme-windows
+          path: target/x86_64-pc-windows-gnu/release/sillage.exe
+  programme-windows:
+    needs: tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: programme-windows
+          path: programme
+      - run: tests/windows.ps1 programme/sillage.exe
+        shell: pwsh
   # Les services de Windows (son AAC, capture, canal nommé) n'existent pas sous Wine.
   windows:
     needs: tests
@@ -93,7 +112,7 @@ jobs:
           tests/arch.sh paquets/Sillage.AppImage
   release:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [tests, arch, son]
+    needs: [tests, programme-windows, arch, son]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

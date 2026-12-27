@@ -115,7 +115,7 @@ fn read(dir: &Path, busy: Option<PathBuf>) -> Vec<Video> {
             })
         })
         .collect();
-    list.sort_by(|a, b| b.modified.cmp(&a.modified));
+    list.sort_by_key(|v| std::cmp::Reverse(v.modified));
     list
 }
 

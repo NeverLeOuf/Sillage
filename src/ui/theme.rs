@@ -56,7 +56,6 @@ pub mod icon {
     pub const DOWN: &str = "\u{E136}";
     pub const CLOSE: &str = "\u{E4F6}";
     pub const WARNING: &str = "\u{E4E0}";
-    pub const INFO: &str = "\u{E2CE}";
     pub const EYE: &str = "\u{E220}";
     pub const EYE_OFF: &str = "\u{E224}";
     pub const SEARCH: &str = "\u{E30C}";

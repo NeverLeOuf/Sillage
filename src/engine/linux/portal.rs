@@ -96,7 +96,10 @@ pub fn shortcuts(keys: Keys, ready: impl Fn(Keys) + Send + Sync + 'static, event
         match bind.await {
             Ok((_session, events, given)) => {
                 ready(given);
-                let each = |(name, pressed): (String, bool)| std::future::ready(find(&name).into_iter().for_each(|a| event(a, pressed)));
+                let each = |(name, pressed): (String, bool)| {
+                    find(&name).into_iter().for_each(|a| event(a, pressed));
+                    std::future::ready(())
+                };
                 events.for_each(each).await;
             }
             Err(e) => {

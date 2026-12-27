@@ -36,7 +36,7 @@ fn layer_name(k: &LayerKind, cameras: &[Device]) -> (&'static str, String) {
 fn corner(n: usize, [_, _, w, h]: [f32; 4]) -> [f32; 4] {
     // La marge verticale compte plus sur une image large : on garde la même en pixels.
     let (mx, my) = (EDGE, EDGE * 16.0 / 9.0);
-    [if n % 2 == 0 { mx } else { 1.0 - w - mx }, if n < 2 { my } else { 1.0 - h - my }, w, h]
+    [if n.is_multiple_of(2) { mx } else { 1.0 - w - mx }, if n < 2 { my } else { 1.0 - h - my }, w, h]
 }
 
 /// Rectangle déplacé, collé aux bords et au centre quand il en est proche. `near` : distance, par axe.
@@ -51,7 +51,7 @@ fn moved([x, y, w, h]: [f32; 4], by: Vec2, near: Vec2) -> [f32; 4] {
 
 /// Rectangle agrandi depuis un coin, en gardant ses proportions et le coin opposé en place.
 fn resized([x, y, w, h]: [f32; 4], n: usize, by: Vec2) -> [f32; 4] {
-    let (sx, sy) = (if n % 2 == 0 { -1.0 } else { 1.0 }, if n < 2 { -1.0 } else { 1.0 });
+    let (sx, sy) = (if n.is_multiple_of(2) { -1.0 } else { 1.0 }, if n < 2 { -1.0 } else { 1.0 });
     let grow = ((w + sx * by.x) / w).max((h + sy * by.y) / h).clamp(0.04 / w.min(h), 1.0 / w.max(h));
     let (nw, nh) = (w * grow, h * grow);
     [if sx < 0.0 { x + w - nw } else { x }, if sy < 0.0 { y + h - nh } else { y }, nw, nh]

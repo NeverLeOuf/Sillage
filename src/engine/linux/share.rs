@@ -1,6 +1,5 @@
 //! Image de l'aperçu restée sur la carte, à importer avec EGL (« dma_buf »).
 
-use gst_video::prelude::*;
 use gstreamer as gst;
 use gstreamer_allocators as gst_alloc;
 use gstreamer_video as gst_video;

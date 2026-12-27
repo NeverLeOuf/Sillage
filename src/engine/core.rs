@@ -900,11 +900,6 @@ impl Core {
                 }
                 Ok(())
             }
-            Command::SetAudio(t, a) => {
-                let mut n = self.settings();
-                n.audio[t as usize] = a;
-                self.command(Command::SetSettings(n))
-            }
             Command::ListSound => {
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {

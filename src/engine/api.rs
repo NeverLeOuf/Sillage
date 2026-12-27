@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
+// Une commande vit le temps d'un envoi : sa taille ne compte pas.
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Linux : ouvre le choix du bureau, qui seul connaît la liste des fenêtres.
     /// Windows : remplit `State::choices`, que l'interface propose elle-même (sauf s'il n'y a qu'un écran).
@@ -50,7 +52,6 @@ pub enum Command {
     /// Version légère d'un passage, réencodée par la carte pour tenir dans `max_mb` millions d'octets.
     /// Voir `State::share` et `State::last_share`.
     Share { path: PathBuf, start: f32, end: f32, max_mb: u32 },
-    SetAudio(Track, AudioTrack),
     /// Affiche une scène, même pendant un enregistrement ou un stream.
     SetScene(usize),
     /// Met à jour `State::cameras`.
@@ -538,7 +539,6 @@ pub struct Alert {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
-    Info,
     Warning,
     /// L'enregistrement ou le stream s'est arrêté.
     Error,

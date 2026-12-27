@@ -91,7 +91,7 @@ pub fn write_png(path: &std::path::Path, t: &Thumbnail) -> Result<(), String> {
 
 /// Taille de l'aperçu : 960 pixels de large au plus, dimensions paires.
 pub fn preview_size(w: u32, h: u32) -> (u32, u32) {
-    let pw = w.min(960).max(2) & !1;
+    let pw = w.clamp(2, 960) & !1;
     (pw, (h * pw / w.max(1)).max(2) & !1)
 }
 

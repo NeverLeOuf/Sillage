@@ -135,6 +135,7 @@ pub fn to_sample(codec: Codec, d: &[u8]) -> Sample {
 }
 
 /// En-têtes livrés à part par l'encodeur (« extradata »).
+#[cfg(windows)]
 pub fn headers_from_extradata(codec: Codec, d: &[u8]) -> Vec<Vec<u8>> {
     to_sample(codec, d).headers
 }

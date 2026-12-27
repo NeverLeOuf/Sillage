@@ -5,7 +5,7 @@ use crate::bits::{headers_from_extradata, Codec};
 use crate::engine::video::{EncoderSpec, Rate};
 use crate::log;
 use std::ffi::c_void;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::time::Duration;
 use windows::core::{s, w};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -443,8 +443,8 @@ unsafe fn take(buf: *mut AMFBuffer) -> Vec<u8> {
         return vec![];
     }
     let p = call!(buf, GetNative) as *const u8;
-    let n = call!(buf, GetSize) as usize;
-    let v = if p == null() { vec![] } else { std::slice::from_raw_parts(p, n).to_vec() };
+    let n = call!(buf, GetSize);
+    let v = if p.is_null() { vec![] } else { std::slice::from_raw_parts(p, n).to_vec() };
     call!(buf, Release);
     v
 }

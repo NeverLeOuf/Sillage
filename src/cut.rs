@@ -294,7 +294,7 @@ pub fn cut(from: &Path, to: &Path, start: f32, end: f32) -> Result<(), String> {
             let Shot { at, length, key, offset, size, frames } = v.shots[i];
             w.push(Sample { data: read(&mut v.file, offset, size)?, key, headers: vec![], frames })?;
             for (n, b) in blocks.iter_mut().enumerate() {
-                while !b.is_empty() && v.sound_date(n, b.start) < at + length {
+                while b.start < b.end && v.sound_date(n, b.start) < at + length {
                     v.copy_sound(&mut w, n, b.start, zero)?;
                     b.start += 1;
                 }

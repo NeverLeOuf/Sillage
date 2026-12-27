@@ -243,12 +243,12 @@ impl Mixer {
             let open = i != Track::Mic as usize || now < self.mic_until;
             let gain = if t.enabled && open { t.volume } else { 0.0 };
             let mut peak = 0f32;
-            for k in 0..BLOCK {
-                for c in 0..2 {
-                    let v = out[i + 1][k][c] * gain;
-                    out[i + 1][k][c] = v;
-                    out[0][k][c] += v;
-                    peak = peak.max(v.abs());
+            let (mix, own) = out.split_at_mut(i + 1);
+            for (m, o) in mix[0].iter_mut().zip(own[0].iter_mut()) {
+                for (m, o) in m.iter_mut().zip(o) {
+                    *o *= gain;
+                    *m += *o;
+                    peak = peak.max(o.abs());
                 }
             }
             // Descente douce, pour un affichage lisible.

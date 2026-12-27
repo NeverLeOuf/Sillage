@@ -21,7 +21,9 @@ use super::video::{GpuTime, Shape};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::Once;
-pub use keys::{parse as parse_key, shortcuts, Keys, Shortcuts};
+#[cfg(test)]
+pub use keys::parse as parse_key;
+pub use keys::{shortcuts, Keys, Shortcuts};
 use target::Target;
 use windows::core::w;
 use windows::Win32::Foundation::FILETIME;

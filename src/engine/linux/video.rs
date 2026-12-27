@@ -650,8 +650,7 @@ pub fn transcode(job: &Job, mut next: impl FnMut() -> Option<(i64, Vec<u8>)>, mu
             return gst::PadProbeReturn::Drop;
         }
         if b.meta::<gst_video::VideoMeta>().is_some_and(|m| m.height() > size.1) {
-            let crop = gst_video::VideoCropMeta::add(b.make_mut(), (0, 0, size.0, size.1));
-            drop(crop);
+            gst_video::VideoCropMeta::add(b.make_mut(), (0, 0, size.0, size.1));
         }
         gst::PadProbeReturn::Ok
     });

@@ -563,7 +563,6 @@ impl eframe::App for App {
         egui::Panel::left("navigation").exact_size(76.0).resizable(false).frame(bar(8)).show(ui, |ui| self.rail(ui));
         if let Some(a) = self.state.alert.clone() {
             let (i, c) = match a.level {
-                Level::Info => (icon::INFO, theme::KEEP_HOVER),
                 Level::Warning => (icon::WARNING, theme::AMBER),
                 Level::Error => (icon::WARNING, theme::RED_HOVER),
             };

@@ -101,7 +101,6 @@ fn apply(s: &mut State, c: Command) {
             s.stream = Some(Stream { status: StreamStatus::Connecting, since: None, kbps, dropped: 0 });
         }
         Command::StopStream => s.stream = None,
-        Command::SetAudio(t, a) => s.settings.audio[t as usize] = a,
         Command::ListSound => {
             let mic = |id: &str, name: &str| Device { id: id.into(), name: name.into() };
             s.mics = vec![mic("usb", "Micro USB"), mic("casque", "Micro du casque")];

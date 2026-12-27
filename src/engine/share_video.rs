@@ -13,6 +13,8 @@ use std::path::Path;
 pub struct Job {
     pub codec: Codec,
     pub size: (u32, u32),
+    /// Linux seulement : le décodeur AMD de Windows s'en passe.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fps: u32,
     /// Les images datées d'avant servent au décodeur, mais ne sont pas gardées. En nanosecondes.
     pub from: i64,
@@ -103,7 +105,7 @@ fn write(v: &mut Video, to: &Path, (start, end): (f64, f64), sound: std::ops::Ra
             done += 1;
             let until = start + done as f64 / p.fps as f64;
             let mut v = v.borrow_mut();
-            while !sound.is_empty() && v.sound(0, start, until).end > sound.start {
+            while sound.start < sound.end && v.sound(0, start, until).end > sound.start {
                 v.copy_sound(&mut out, 0, sound.start, start)?;
                 sound.start += 1;
             }

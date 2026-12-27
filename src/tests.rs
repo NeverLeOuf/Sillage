@@ -99,7 +99,7 @@ fn encoder_with_mock() {
     unsafe {
         let h = LoadLibraryW(w!("amfrt64.dll")).unwrap();
         type F = unsafe extern "C" fn() -> i32;
-        let f = |n| std::mem::transmute::<_, F>(GetProcAddress(h, n).unwrap())();
+        let f = |n| std::mem::transmute::<unsafe extern "system" fn() -> isize, F>(GetProcAddress(h, n).unwrap())();
         assert_eq!((f(s!("mock_live")), f(s!("mock_unknown"))), (0, 0), "objets non libérés, réglages inconnus");
         assert!(f(s!("mock_props")) > 80);
     }
@@ -251,6 +251,7 @@ fn windows_pc() {
     keys.set([(Action::Mark, "Ctrl+Shift+M".into()), (Action::Clip, "Alt+Nimporte".into())].into());
     println!("raccourcis : {:?}", rx.recv_timeout(Duration::from_secs(2)));
     let _ = pad.kill();
+    let _ = pad.wait();
 }
 
 /// Le filtre du micro retire le souffle, garde la voix, et ne la décale pas.
