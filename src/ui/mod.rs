@@ -304,6 +304,12 @@ pub fn run(demo: bool, hidden: bool) {
         system::give_back_memory();
         if let Err(e) = r {
             crate::log!("la fenêtre n'a pas pu s'ouvrir : {e}");
+            // Sans pilote OpenGL, rien ne peut se dessiner : le système affiche le message à notre place.
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Sillage")
+                .set_description("La fenêtre n'a pas pu s'ouvrir : la carte graphique ne répond pas. Installez ou mettez à jour son pilote, puis relancez Sillage.")
+                .show();
             break;
         }
         if !has_tray || !Prefs::load().background {
