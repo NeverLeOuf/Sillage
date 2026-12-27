@@ -120,7 +120,7 @@ impl Encoder {
     }
 
     unsafe fn configure(&self, s: &EncoderSpec, width: u32, height: u32) -> Res<()> {
-        let gop = s.fps as i64 * 2;
+        let gop = s.fps as i64 * s.key_seconds as i64;
         let (qp, bits) = match s.rate {
             Rate::Quality(q) => (q as i64, None),
             Rate::Constant(k) => (0, Some(k as i64 * 1000)),

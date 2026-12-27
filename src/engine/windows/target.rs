@@ -50,6 +50,11 @@ impl Target {
         }
     }
 
+    pub fn height(self) -> Option<u32> {
+        let (_, r) = screen_info(self.monitor().0 as isize)?;
+        u32::try_from(r.bottom - r.top).ok()
+    }
+
     /// Fréquence de l'écran où se trouve la source.
     pub fn refresh(self) -> Option<f64> {
         let (name, _) = screen_info(self.monitor().0 as isize)?;

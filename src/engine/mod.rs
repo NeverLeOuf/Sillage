@@ -17,7 +17,8 @@ pub mod video;
 #[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
 pub mod platform;
 
-use api::{Command, State, Thumbnail};
+use crate::hold::Hold;
+use api::{Command, PreviewFrame, State, Thumbnail};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -28,7 +29,7 @@ use self::core::Msg;
 pub struct Engine {
     tx: mpsc::Sender<Msg>,
     state: Arc<Mutex<State>>,
-    preview: Arc<Mutex<Option<Arc<Thumbnail>>>>,
+    preview: Arc<Mutex<Option<Arc<PreviewFrame>>>>,
     last_image: Arc<Mutex<Option<Arc<Thumbnail>>>>,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -49,25 +50,25 @@ impl Engine {
     }
 
     pub fn state(&self) -> State {
-        self.state.lock().unwrap().clone()
+        self.state.hold().clone()
     }
 
     /// Dernière image de l'aperçu (960 pixels de large au plus). `on_change` est appelé à
     /// chaque nouvelle image ; `Arc::ptr_eq` dit si elle a changé.
-    pub fn preview(&self) -> Option<Arc<Thumbnail>> {
-        self.preview.lock().unwrap().clone()
+    pub fn preview(&self) -> Option<Arc<PreviewFrame>> {
+        self.preview.hold().clone()
     }
 
     /// Petite image prise à la fin du dernier enregistrement ou du dernier clip, même sans aperçu. Elle est
     /// prête quand `State::last_recording` ou `State::last_clip` change.
     pub fn last_image(&self) -> Option<Arc<Thumbnail>> {
-        self.last_image.lock().unwrap().clone()
+        self.last_image.hold().clone()
     }
 
     /// À appeler avant de quitter le programme : attend que les vidéos soient terminées.
     pub fn quit(&self) {
         self.send(Command::Quit);
-        let thread = self.thread.lock().unwrap().take();
+        let thread = self.thread.hold().take();
         if let Some(t) = thread {
             let _ = t.join();
         }

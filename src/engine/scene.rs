@@ -1,6 +1,7 @@
 //! Scènes : ce qui se superpose dans la vidéo, et où. Les textes et les images sont dessinés une seule
 //! fois ; la carte graphique les assemble ensuite avec la capture.
 
+use crate::hold::Hold;
 use super::api::{Layer, LayerKind, Scene, Thumbnail};
 use super::platform::camera;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
@@ -39,7 +40,7 @@ impl Placed {
         match &self.content {
             Content::Capture => None,
             Content::Picture(t) => Some(t.clone()),
-            Content::Camera(c) => c.latest.lock().unwrap().clone(),
+            Content::Camera(c) => c.latest.hold().clone(),
         }
     }
 
@@ -62,11 +63,11 @@ pub struct Stage(Arc<Mutex<Vec<Placed>>>);
 
 impl Stage {
     pub fn layers(&self) -> Vec<Placed> {
-        self.0.lock().unwrap().clone()
+        self.0.hold().clone()
     }
 
     pub fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.0.hold().clear();
     }
 
     /// Affiche une scène dans une vidéo de taille `out`. Rend ce qui n'a pas pu être chargé.
@@ -74,7 +75,7 @@ impl Stage {
     pub fn show(&self, scene: &Scene, out: (u32, u32), failed: impl Fn(String) + Clone + Send + 'static) -> Vec<String> {
         // Une caméra déjà ouverte reste ouverte : la rouvrir prendrait une seconde.
         let open: HashMap<String, Arc<Camera>> = {
-            let old = self.0.lock().unwrap();
+            let old = self.0.hold();
             old.iter().filter_map(|p| if let Content::Camera(c) = &p.content { Some((c._source.id.clone(), c.clone())) } else { None }).collect()
         };
         let mut errors = vec![];
@@ -108,7 +109,7 @@ impl Stage {
                 matches!(p.content, Content::Capture) || n <= MAX_LAYERS
             });
         }
-        let old = std::mem::replace(&mut *self.0.lock().unwrap(), new);
+        let old = std::mem::replace(&mut *self.0.hold(), new);
         // Les caméras inutiles se ferment ici, sans bloquer la capture.
         drop(old);
         errors
@@ -119,7 +120,7 @@ impl Camera {
     fn open(id: &str, failed: impl Fn(String) + Send + 'static) -> Result<Arc<Camera>, String> {
         let latest: Latest = Arc::default();
         let l = latest.clone();
-        let source = camera::Source::open(id, move |t| *l.lock().unwrap() = Some(Arc::new(t)), failed)?;
+        let source = camera::Source::open(id, move |t| *l.hold() = Some(Arc::new(t)), failed)?;
         Ok(Arc::new(Camera { latest, _source: source }))
     }
 }

@@ -79,7 +79,7 @@ fn encoder_with_mock() {
     let dir = std::env::var("STREAMS").unwrap_or("Z:/tmp/s".into());
     for codec in Codec::ALL {
         for rate in [Rate::Quality(30), Rate::Quality(21), Rate::Constant(6000)] {
-            let e = unsafe { Encoder::new(8 as *mut _, &EncoderSpec { codec, rate, fps: 60, max_height: None }, 1920, 1080) }.unwrap();
+            let e = unsafe { Encoder::new(8 as *mut _, &EncoderSpec { codec, rate, fps: 60, max_height: None, key_seconds: 2 }, 1920, 1080) }.unwrap();
             assert!(!e.headers.is_empty());
             let out = std::fs::File::create(format!("{dir}/mock-{}.mp4", codec.name())).unwrap();
             let mut w = Mp4Writer::new(out, codec, 1920, 1080, 60);

@@ -1,5 +1,6 @@
 //! « Tester mon PC » : essaie chaque encodeur sur la vraie carte et dit ce qui marche.
 
+use crate::hold::Hold;
 use super::core::SavedSource;
 use super::platform;
 use super::video::{EncoderSpec, Rate, Shape};
@@ -35,12 +36,12 @@ pub fn run(source: &mut SavedSource, mut line: impl FnMut(String)) -> Result<(),
                 // dates, octets, images clés
                 let seen: Arc<Mutex<(Vec<i64>, usize, usize)>> = Arc::default();
                 let s = seen.clone();
-                let b = c.add(EncoderSpec { codec, rate, fps, max_height: None }, move |p| {
-                    let mut s = s.lock().unwrap();
+                let b = c.add(EncoderSpec { codec, rate, fps, max_height: None, key_seconds: 2 }, move |p| {
+                    let mut s = s.hold();
                     s.0.push(p.pts);
                     s.1 += p.sample.data.len();
                     s.2 += p.sample.key as usize;
-                });
+                }, |_| {});
                 let b = match b {
                     Ok(b) => b,
                     Err(e) => {
@@ -55,7 +56,7 @@ pub fn run(source: &mut SavedSource, mut line: impl FnMut(String)) -> Result<(),
                 c.force_key(&b);
                 std::thread::sleep(Duration::from_millis(200));
                 c.remove(b);
-                let s = seen.lock().unwrap();
+                let s = seen.hold();
                 if s.0.len() < 2 {
                     line(format!("{label} : ÉCHEC, aucune image"));
                     continue;

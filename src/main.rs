@@ -8,6 +8,7 @@ mod bits;
 mod cli;
 mod cut;
 mod engine;
+mod hold;
 mod mp4;
 mod ui;
 

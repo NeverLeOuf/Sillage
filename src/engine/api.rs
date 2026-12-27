@@ -17,10 +17,10 @@ pub enum Command {
     ChooseSource(SourceKind),
     /// Retient une entrée de `State::choices`. `None` : referme la liste.
     Choose(Option<u64>),
-    /// Aperçu en direct, à lire avec `Engine::preview`, en images par seconde (de 1 à 30). `None` : coupé.
+    /// Aperçu en direct, à lire avec `Engine::preview`. `None` : coupé.
     /// À couper dès que la fenêtre n'est plus visible : il fait tourner la capture même sans enregistrement,
     /// et coûte un peu de travail à la carte.
-    SetPreview(Option<u32>),
+    SetPreview(Option<Preview>),
     /// Mesure le débit d'envoi, une dizaine de secondes. Des données sans contenu partent vers un serveur
     /// public de Cloudflare : l'interface doit le dire, et ne l'envoyer que sur un clic. Voir `State::upload`.
     TestUpload,
@@ -59,6 +59,29 @@ pub enum Command {
     Check,
     /// Termine proprement les fichiers en cours. Voir `Engine::quit`.
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preview {
+    /// De 1 à 30.
+    pub fps: u32,
+    /// La fenêtre sait afficher une image restée sur la carte. Le moteur peut quand même répondre par des pixels.
+    pub gpu: bool,
+}
+
+/// Image de l'aperçu, déjà réduite.
+#[derive(Debug)]
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub image: PreviewImage,
+}
+
+#[derive(Debug)]
+pub enum PreviewImage {
+    Cpu(Arc<Thumbnail>),
+    /// Reste valable et ne change plus tant que son `Arc<PreviewFrame>` est tenu.
+    Gpu(super::platform::share::Shared),
 }
 
 /// Ce qu'une touche peut déclencher depuis un jeu.
@@ -204,6 +227,10 @@ pub struct Settings {
     pub max_height: Option<u32>,
     /// De 24 à 240.
     pub fps: u32,
+    /// Expert : fidélité, de 0 (parfaite) à 51. Remplace `quality`, sauf `Custom`. `None` : automatique.
+    pub qp: Option<u8>,
+    /// Expert : secondes entre deux images clés, de 1 à 10. `None` : 2. Le stream garde toujours 2.
+    pub key_seconds: Option<u32>,
     pub audio: [AudioTrack; 3],
     /// `Device::id` du micro. `None`, ou micro débranché : celui choisi dans les réglages du système.
     pub mic: Option<String>,
@@ -248,6 +275,8 @@ impl Default for Settings {
             record_kbps: 35_000,
             max_height: None,
             fps: 60,
+            qp: None,
+            key_seconds: None,
             audio: [AudioTrack { enabled: true, volume: 1.0 }; 3],
             mic: None,
             mic_denoise: false,
@@ -346,7 +375,7 @@ pub struct ModeInfo {
     pub mb_per_hour: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Upload {
     pub running: bool,
     /// Débit mesuré. 0 : aucun.

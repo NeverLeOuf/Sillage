@@ -3,19 +3,22 @@
 //! Une seule capture sert à tout. La conversion est faite une fois, puis chaque sortie (fichier et
 //! clips d'un côté, stream de l'autre) ajoute ou retire son encodeur sans toucher aux autres.
 
+use crate::hold::Hold;
 use super::portal::Portal;
 use crate::bits::{to_sample, Codec};
 use crate::engine::output::Picture;
-use crate::engine::api::Thumbnail;
+use crate::engine::api::{Preview, PreviewFrame, PreviewImage, Thumbnail};
 use crate::engine::scene::{Content, Stage, MAX_LAYERS};
 use crate::engine::video::{output_size, copy, shrink, EncoderSpec, Info, Rate, Shape};
 use gst::prelude::*;
 use gst_video::prelude::*;
+use gst::glib;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -69,6 +72,15 @@ impl Gpu {
             .max_by_key(|n| read(format!("/sys/class/drm/{n}/device/mem_info_vram_total")).parse::<u64>().unwrap_or(0))
             .map(|node| Gpu { node })
             .ok_or_else(|| "aucune carte AMD trouvée".into())
+    }
+
+    /// Nom commercial, lu dans la liste fournie avec libdrm.
+    pub fn name(&self) -> String {
+        let read = |f: &str| std::fs::read_to_string(format!("/sys/class/drm/{}/device/{f}", self.node)).unwrap_or_default();
+        let hex = |f: &str| read(f).trim().trim_start_matches("0x").to_uppercase();
+        let (id, rev) = (hex("device"), hex("revision"));
+        let list = std::fs::read_to_string("/usr/share/libdrm/amdgpu.ids").unwrap_or_default();
+        marketing_name(&list, &id, &rev).unwrap_or_else(|| "Carte AMD".into())
     }
 
     /// GStreamer nomme la première carte « vaXXX » et les suivantes « varenderD129XXX ».
@@ -195,8 +207,8 @@ impl Composer {
         source.add_probe(gst::PadProbeType::BUFFER, move |_, i| {
             let Some(b) = i.buffer() else { return gst::PadProbeReturn::Ok };
             let (pts, dur) = (b.pts(), b.duration());
-            let size = *c.size.lock().unwrap();
-            let mut slots = slots.lock().unwrap();
+            let size = *c.size.hold();
+            let mut slots = slots.hold();
             let mut slots = slots.iter_mut();
             if let Some(s) = slots.next() {
                 s.show(Some(black.clone()), (0, 0, size.0 as i32, size.1 as i32), 0, pts, dur);
@@ -223,7 +235,7 @@ impl Composer {
     }
 
     fn resize(&self, w: u32, h: u32) {
-        *self.size.lock().unwrap() = (w, h);
+        *self.size.hold() = (w, h);
         for (e, format) in &self.outs {
             if let Ok(c) = format!("{format},width={w},height={h}").parse::<gst::Caps>() {
                 e.set_property("caps", c);
@@ -247,9 +259,17 @@ pub struct Capture {
     gpu: Gpu,
     /// Format des images converties.
     surface: &'static str,
+    guards: Arc<Mutex<Vec<Guard>>>,
     pub info: Info,
     base: i64,
     _portal: Portal,
+}
+
+/// Surveille une sortie : ses pannes ne concernent qu'elle.
+struct Guard {
+    names: Vec<glib::GString>,
+    dead: Arc<AtomicBool>,
+    failed: Box<dyn Fn(String) + Send + Sync>,
 }
 
 pub struct Branch {
@@ -320,7 +340,7 @@ impl Capture {
         let (f, o) = (found.clone(), out.clone());
         pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, i| {
             if let Some(gst::EventView::Caps(c)) = i.event().map(|e| e.view()) {
-                let mut found = f.lock().unwrap();
+                let mut found = f.hold();
                 if let (None, Some(s)) = (&*found, c.caps().structure(0)) {
                     let get = |k: &str| s.get::<i32>(k).unwrap_or(0) as u32;
                     let (width, height) = output_size(get("width"), get("height"), shape.max_height);
@@ -332,10 +352,27 @@ impl Capture {
                     if let Ok(c) = size.parse::<gst::Caps>() {
                         o.set_property("caps", c);
                     }
-                    *found = Some(Info { width, height, max_fps, direct });
+                    *found = Some(Info { width, height, source_height: get("height"), max_fps, direct });
                 }
             }
             gst::PadProbeReturn::Ok
+        });
+
+        let guards: Arc<Mutex<Vec<Guard>>> = Arc::default();
+        let g = guards.clone();
+        // Appelé sur le fil en panne, avant que l'erreur ne remonte vers la capture.
+        pipeline.bus().ok_or("pipeline sans bus")?.set_sync_handler(move |_, m| {
+            if let (gst::MessageView::Error(_), Some(src)) = (m.view(), m.src()) {
+                let name = src.name();
+                if let Some(g) = g.hold().iter().find(|g| g.names.contains(&name)) {
+                    if !g.dead.swap(true, Ordering::SeqCst) {
+                        crate::log_line(&format!("sortie arrêtée : {}", describe(m)));
+                        (g.failed)("l'encodeur vidéo a échoué".into());
+                    }
+                    return gst::BusSyncReply::Drop;
+                }
+            }
+            gst::BusSyncReply::Pass
         });
 
         let stop = |e: String| {
@@ -350,7 +387,7 @@ impl Capture {
         let limit = Instant::now() + Duration::from_secs(6);
         let bus = pipeline.bus().ok_or("pipeline sans bus")?;
         let ready = post.static_pad("src").ok_or("convertisseur sans sortie")?;
-        while found.lock().unwrap().is_none() || ready.current_caps().is_none() {
+        while found.hold().is_none() || ready.current_caps().is_none() {
             if let Some(m) = bus.timed_pop_filtered(gst::ClockTime::from_mseconds(20), &[gst::MessageType::Error, gst::MessageType::Eos]) {
                 return stop(describe(&m));
             }
@@ -358,7 +395,7 @@ impl Capture {
                 return stop("le bureau n'envoie aucune image".into());
             }
         }
-        let info = found.lock().unwrap().clone().ok_or("taille inconnue")?;
+        let info = found.hold().clone().ok_or("taille inconnue")?;
         let base = pipeline.base_time().map_or(0, |t| t.nseconds() as i64);
         let weak = pipeline.downgrade();
         std::thread::spawn(move || loop {
@@ -371,11 +408,11 @@ impl Capture {
                 return failed(describe(&m));
             }
         });
-        Ok(Capture { pipeline, fps, tee, gpu: gpu.clone(), surface, info, base, _portal: portal })
+        Ok(Capture { pipeline, fps, tee, gpu: gpu.clone(), surface, guards, info, base, _portal: portal })
     }
 
     /// Ajoute un encodeur pendant que la capture tourne.
-    pub fn add(&self, spec: EncoderSpec, packet: impl Fn(Picture) + Send + Sync + 'static) -> Res<Branch> {
+    pub fn add(&self, spec: EncoderSpec, packet: impl Fn(Picture) + Send + Sync + 'static, failed: impl Fn(String) + Send + Sync + 'static) -> Res<Branch> {
         let missing = || format!("votre carte n'encode pas en {}", spec.codec.name());
         let enc = self.gpu.factory(encoder_kind(spec.codec)).ok_or_else(missing)?.create().build().map_err(|_| missing())?;
         configure(&enc, &spec);
@@ -426,17 +463,25 @@ impl Capture {
             chain.extend([post, caps(&format!("{},width={w},height={h}", self.surface))?]);
         }
         chain.extend([enc.clone(), parse, sink.upcast()]);
-        self.attach(chain, enc).ok_or_else(missing)
+        // Essai d'une panne du stream seul.
+        if fake() && matches!(spec.rate, Rate::Constant(_)) {
+            if let Some(n) = std::env::var("PANNE").ok().and_then(|n| n.parse::<i32>().ok()) {
+                let e = make("identity")?;
+                e.set_property("error-after", n);
+                chain.insert(1, e);
+            }
+        }
+        self.attach(chain, enc, failed).ok_or_else(missing)
     }
 
     /// Petites images pour la fenêtre. La carte les réduit avant de les donner au processeur.
-    pub fn add_preview(&self, (w, h): (u32, u32), fps: u32, frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
+    pub fn add_preview(&self, (w, h): (u32, u32), want: Preview, frame: impl Fn(PreviewFrame) + Send + Sync + 'static) -> Res<Branch> {
         let queue = make("queue")?;
         queue.set_property("max-size-buffers", 1u32);
         queue.set_property_from_str("leaky", "downstream");
         let rate = make("videorate")?;
         rate.set_property("drop-only", true);
-        rate.set_property("max-rate", fps as i32);
+        rate.set_property("max-rate", want.fps as i32);
         let post = self.gpu.factory("postproc").and_then(|f| f.create().build().ok()).ok_or("aperçu indisponible")?;
         let small = caps(&format!("video/x-raw,width={w},height={h}"))?;
         let rgba: gst::Caps = "video/x-raw,format=RGBA".parse().map_err(|_| "aperçu indisponible")?;
@@ -450,7 +495,7 @@ impl Capture {
                     .new_sample(move |s| {
                         let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                         if let Some(t) = pixels(&sample, copy) {
-                            frame(t);
+                            frame(PreviewFrame { width: t.width, height: t.height, image: PreviewImage::Cpu(Arc::new(t)) });
                         }
                         Ok(gst::FlowSuccess::Ok)
                     })
@@ -458,7 +503,7 @@ impl Capture {
             )
             .build();
         let main = rate.clone();
-        self.attach(vec![queue, rate, post, small, make("videoconvertscale")?, sink.upcast()], main).ok_or_else(|| "aperçu indisponible".into())
+        self.attach(vec![queue, rate, post, small, make("videoconvertscale")?, sink.upcast()], main, |e| crate::log_line(&format!("aperçu arrêté : {e}"))).ok_or_else(|| "aperçu indisponible".into())
     }
 
     /// Change la cadence d'un aperçu qui tourne.
@@ -467,13 +512,21 @@ impl Capture {
     }
 
     /// Branche une suite d'éléments sur la capture qui tourne.
-    fn attach(&self, elements: Vec<gst::Element>, main: gst::Element) -> Option<Branch> {
+    fn attach(&self, elements: Vec<gst::Element>, main: gst::Element, failed: impl Fn(String) + Send + Sync + 'static) -> Option<Branch> {
+        let dead = Arc::new(AtomicBool::new(false));
+        let names: Vec<glib::GString> = elements.iter().map(|e| e.name()).collect();
+        self.guards.hold().push(Guard { names: names.clone(), dead: dead.clone(), failed: Box::new(failed) });
         let link = || -> Option<gst::Pad> {
             gst::Element::link_many(&elements).ok()?;
             for e in elements.iter().rev() {
                 e.sync_state_with_parent().ok()?;
             }
             let pad = self.tee.request_pad_simple("src_%u")?;
+            // Cet encodeur tombé, la capture ne doit plus rien lui envoyer : son erreur remonterait jusqu'à elle.
+            let d = dead.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if d.load(Ordering::SeqCst) { gst::PadProbeReturn::Drop } else { gst::PadProbeReturn::Ok }
+            });
             pad.link(&elements[0].static_pad("sink")?).ok()?;
             Some(pad)
         };
@@ -515,6 +568,9 @@ impl Capture {
     }
 
     fn discard(&self, elements: &[gst::Element]) {
+        if let Some(first) = elements.first().map(|e| e.name()) {
+            self.guards.hold().retain(|g| !g.names.contains(&first));
+        }
         for e in elements {
             let _ = e.set_state(gst::State::Null);
         }
@@ -549,7 +605,7 @@ fn configure(e: &gst::Element, s: &EncoderSpec) {
             e.set_property_from_str(k, &v);
         }
     };
-    set("key-int-max", (s.fps * 2).to_string());
+    set("key-int-max", (s.fps * s.key_seconds).to_string());
     if fake() {
         set("speed-preset", "ultrafast".into());
         set("tune", "zerolatency".into());
@@ -558,7 +614,7 @@ fn configure(e: &gst::Element, s: &EncoderSpec) {
             set("bitrate", k.to_string());
         }
         if s.codec == Codec::Av1 {
-            set("intra-period-length", (s.fps * 2 - 1).to_string());
+            set("intra-period-length", (s.fps * s.key_seconds - 1).to_string());
         }
         return;
     }
@@ -609,4 +665,13 @@ pub fn thumbnail(portal: &Portal) -> Option<Thumbnail> {
     let image = sample.and_then(|s| pixels(&s, shrink));
     let _ = pipeline.set_state(gst::State::Null);
     image
+}
+
+/// Lignes « 744C, C8, AMD Radeon RX 7900 XTX ».
+pub fn marketing_name(list: &str, id: &str, rev: &str) -> Option<String> {
+    list.lines().find_map(|l| {
+        let mut p = l.splitn(3, ',').map(str::trim);
+        let same = |a: &str, b: &str| u32::from_str_radix(a, 16).is_ok_and(|a| u32::from_str_radix(b, 16) == Ok(a));
+        (same(p.next()?, id) && same(p.next()?, rev)).then(|| p.next().map(String::from))?
+    })
 }

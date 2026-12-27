@@ -3,15 +3,17 @@
 //!
 //! Une seule capture sert à tout. Chaque sortie ajoute ou retire son encodeur sans toucher aux autres.
 
+use crate::hold::Hold;
 use super::amf::Encoder;
 use super::compose::Canvas;
 use super::sound::now;
 use super::target::Target;
 use super::{Ctx, Res};
-use crate::bits::to_sample;
-use crate::engine::api::Thumbnail;
+use crate::bits::{to_sample, Codec};
+use super::share::Shared;
+use crate::engine::api::{Preview, PreviewFrame, PreviewImage, Thumbnail};
 use crate::engine::output::Picture;
-use crate::engine::video::{copy, output_size, shrink, EncoderSpec, Info, Shape, PREVIEW_FPS};
+use crate::engine::video::{copy, output_size, shrink, EncoderSpec, Info, Rate, Shape, PREVIEW_FPS};
 use crate::log;
 use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
@@ -19,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{factory, Interface, PCWSTR};
+use windows::core::{factory, BOOL, Interface, PCWSTR};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::*;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -68,6 +70,8 @@ enum Turn {
     ToVideo,
     /// Une image NV12 redevient du RVB, pour l'aperçu.
     ToRgb,
+    /// Pareil, dans une texture que la fenêtre peut ouvrir.
+    Share,
     /// NV12 vers NV12, en plus petit, pour le stream.
     Shrink,
 }
@@ -107,10 +111,11 @@ impl Converter {
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: if turn == Turn::ToRgb { DXGI_FORMAT_B8G8R8A8_UNORM } else { DXGI_FORMAT_NV12 },
+                Format: if matches!(turn, Turn::ToRgb | Turn::Share) { DXGI_FORMAT_B8G8R8A8_UNORM } else { DXGI_FORMAT_NV12 },
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                MiscFlags: if turn == Turn::Share { D3D11_RESOURCE_MISC_SHARED.0 as u32 } else { 0 },
                 ..Default::default()
             };
             let mut tex = None;
@@ -129,7 +134,7 @@ impl Converter {
             let (screen, video) = (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
             let (from, to) = match turn {
                 Turn::ToVideo => (screen, video),
-                Turn::ToRgb => (video, screen),
+                Turn::ToRgb | Turn::Share => (video, screen),
                 Turn::Shrink => (video, video),
             };
             c1.VideoProcessorSetStreamColorSpace1(&proc_, 0, from);
@@ -336,44 +341,118 @@ unsafe fn map(ctx: &ID3D11DeviceContext, t: &ID3D11Texture2D, flags: u32, f: imp
 struct View {
     size: (u32, u32),
     fps: AtomicU32,
-    frame: Box<dyn Fn(Thumbnail) + Send + Sync>,
+    gpu: bool,
+    frame: Box<dyn Fn(PreviewFrame) + Send + Sync>,
 }
 
-/// Aperçu : la carte réduit l'image, et le processeur la lit un tour plus tard pour ne jamais l'attendre.
-struct Preview {
+/// Images en rotation pour l'aperçu.
+const VIEWS: usize = 3;
+
+/// Aperçu. Le fil de capture demande seulement à la carte de réduire l'image : il ne la lit jamais.
+struct Small {
     view: Arc<View>,
     /// En panne : on ne réessaie pas à chaque image.
     broken: bool,
     conv: Converter,
-    copy: ID3D11Texture2D,
-    pending: bool,
     next: Instant,
+    way: Way,
 }
 
-impl Preview {
-    unsafe fn new(g: &Grab, w: u32, h: u32, view: Arc<View>) -> Res<Preview> {
+enum Way {
+    /// Un autre fil lit les pixels, quand la carte a fini.
+    Read { copies: Arc<Vec<(ID3D11Texture2D, AtomicBool)>>, ready: mpsc::Sender<usize> },
+    /// La fenêtre affiche la texture elle-même.
+    Share { frames: Vec<(isize, Arc<()>)>, luid: (u32, i32), done: ID3D11Query, pending: Option<usize> },
+}
+
+impl Small {
+    unsafe fn new(g: &Grab, w: u32, h: u32, view: Arc<View>) -> Res<Small> {
         let size = SizeInt32 { Width: w as i32, Height: h as i32 };
-        let conv = Converter::new(&g.dev, &g.ctx, size, view.size, PREVIEW_FPS, 1, Turn::ToRgb)?;
-        let copy = readable(&g.dev, &conv.outs[0].0)?;
-        Ok(Preview { view, broken: false, conv, copy, pending: false, next: Instant::now() })
+        let make = |turn| Converter::new(&g.dev, &g.ctx, size, view.size, PREVIEW_FPS, VIEWS, turn);
+        if view.gpu {
+            match make(Turn::Share).and_then(|c| Small::shared(g, &c).map(|way| (c, way))) {
+                Ok((conv, way)) => return Ok(Small { view, broken: false, conv, next: Instant::now(), way }),
+                Err(e) => log!("aperçu lu par le processeur ({e})"),
+            }
+        }
+        let conv = make(Turn::ToRgb)?;
+        let copies = (0..VIEWS).map(|_| Ok((readable(&g.dev, &conv.outs[0].0)?, AtomicBool::new(false)))).collect::<Res<Vec<_>>>()?;
+        let copies = Arc::new(copies);
+        let (ready, rx) = mpsc::channel::<usize>();
+        let (c, v, ctx) = (copies.clone(), view.clone(), g.ctx.clone());
+        // S'arrête quand la capture abandonne l'aperçu.
+        std::thread::spawn(move || {
+            for i in rx {
+                let limit = Instant::now() + Duration::from_millis(300);
+                // Carte chargée par le jeu : on attend ici, sans tenir Direct3D.
+                let t = loop {
+                    match unsafe { read_if_ready(&ctx, &c[i].0, copy) } {
+                        Ok(None) if Instant::now() < limit => std::thread::sleep(Duration::from_millis(2)),
+                        r => break r.ok().flatten(),
+                    }
+                };
+                c[i].1.store(false, SeqCst);
+                if let Some(t) = t {
+                    (v.frame)(PreviewFrame { width: t.width, height: t.height, image: PreviewImage::Cpu(Arc::new(t)) });
+                }
+            }
+        });
+        Ok(Small { view, broken: false, conv, next: Instant::now(), way: Way::Read { copies, ready } })
+    }
+
+    unsafe fn shared(g: &Grab, conv: &Converter) -> Res<Way> {
+        let mut frames = vec![];
+        for (t, _) in &conv.outs {
+            let r: IDXGIResource = t.cast().ctx("Texture partagée")?;
+            frames.push((r.GetSharedHandle().ctx("Texture partagée")?.0 as isize, Arc::new(())));
+        }
+        let adapter = g.dev.cast::<IDXGIDevice>().and_then(|d| d.GetAdapter()).ctx("Carte graphique")?;
+        let luid = adapter.GetDesc().ctx("Carte graphique")?.AdapterLuid;
+        let mut done = None;
+        g.dev.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut done)).ctx("Texture partagée")?;
+        Ok(Way::Share { frames, luid: (luid.LowPart, luid.HighPart), done: done.ok_or("requête vide")?, pending: None })
     }
 
     unsafe fn step(&mut self, g: &Grab, from: &ID3D11Texture2D) -> Res<()> {
+        if let Way::Share { frames, luid, done, pending } = &mut self.way {
+            if let Some(i) = *pending {
+                // Publiée seulement une fois dessinée ; sinon on repassera à la prochaine image.
+                let mut ended = BOOL(0);
+                let flags = D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32;
+                let r = g.ctx.GetData(&*done, Some(&mut ended as *mut _ as *mut _), size_of::<BOOL>() as u32, flags);
+                r.ctx("Aperçu")?;
+                if !ended.as_bool() {
+                    return Ok(());
+                }
+                *pending = None;
+                let (handle, keep) = &frames[i];
+                let shared = Shared { handle: *handle, luid: *luid, _keep: keep.clone() };
+                (self.view.frame)(PreviewFrame { width: self.view.size.0, height: self.view.size.1, image: PreviewImage::Gpu(shared) });
+            }
+        }
         if Instant::now() < self.next {
             return Ok(());
         }
         let step = 1_000_000 / self.view.fps.load(SeqCst).clamp(1, PREVIEW_FPS) as u64;
-        if self.pending {
-            // Carte chargée par le jeu : on repassera, plutôt que de faire attendre la capture.
-            match read_if_ready(&g.ctx, &self.copy, copy)? {
-                Some(t) => (self.view.frame)(t),
-                None => return Ok(()),
+        // Toutes les images sont encore prises : celle-ci est sautée.
+        match &mut self.way {
+            Way::Read { copies, ready } => {
+                let Some(i) = copies.iter().position(|c| !c.1.load(SeqCst)) else { return Ok(()) };
+                self.conv.run(from, i)?;
+                g.ctx.CopyResource(&copies[i].0, &self.conv.outs[i].0);
+                g.ctx.Flush();
+                copies[i].1.store(true, SeqCst);
+                let _ = ready.send(i);
+            }
+            Way::Share { frames, done, pending, .. } => {
+                let Some(i) = frames.iter().position(|f| Arc::strong_count(&f.1) == 1) else { return Ok(()) };
+                self.conv.run(from, i)?;
+                g.ctx.End(&*done);
+                g.ctx.Flush();
+                *pending = Some(i);
             }
         }
         self.next = Instant::now() + Duration::from_micros(step - 2_000);
-        self.conv.run(from, 0)?;
-        g.ctx.CopyResource(&self.copy, &self.conv.outs[0].0);
-        self.pending = true;
         Ok(())
     }
 }
@@ -406,6 +485,9 @@ pub fn thumbnail(target: Target) -> Res<Thumbnail> {
 /// Un encodeur branché sur la capture.
 struct Lane {
     enc: Encoder,
+    /// En panne : elle ne reçoit plus d'images. Les autres encodeurs et la capture continuent.
+    dead: AtomicBool,
+    failed: Box<dyn Fn(String) + Send + Sync>,
     fps: u32,
     /// Réduit l'image pour cet encodeur seulement. Utilisé par le seul fil de capture.
     small: Option<Mutex<Converter>>,
@@ -438,8 +520,7 @@ pub struct Capture {
     dev: ID3D11Device,
     outputs: Arc<Outputs>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    failed: Failed,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Capture {
@@ -447,7 +528,7 @@ impl Capture {
     pub fn start(target: Target, shape: Shape, failed: impl Fn(String) + Send + 'static) -> Res<Capture> {
         let once = Mutex::new(Some(failed));
         let failed: Failed = Arc::new(move |e| {
-            let f = once.lock().unwrap().take();
+            let f = once.hold().take();
             if let Some(f) = f {
                 f(e)
             }
@@ -466,11 +547,11 @@ impl Capture {
         });
         let thread = thread.map_err(|e| e.to_string())?;
         let (info, dev) = rx.recv().map_err(|_| "la capture ne démarre pas")??;
-        Ok(Capture { info, dev, outputs, stop, thread: Some(thread), failed })
+        Ok(Capture { info, dev, outputs, stop, thread: Mutex::new(Some(thread)) })
     }
 
     /// Ajoute un encodeur pendant que la capture tourne.
-    pub fn add(&self, spec: EncoderSpec, packet: impl Fn(Picture) + Send + Sync + 'static) -> Res<Branch> {
+    pub fn add(&self, spec: EncoderSpec, packet: impl Fn(Picture) + Send + Sync + 'static, failed: impl Fn(String) + Send + Sync + 'static) -> Res<Branch> {
         let full = (self.info.width, self.info.height);
         let (w, h) = output_size(full.0, full.1, spec.max_height);
         let small = if (w, h) == full {
@@ -482,8 +563,8 @@ impl Capture {
         };
         let enc = unsafe { Encoder::new(self.dev.as_raw(), &spec, w, h) }
             .map_err(|e| format!("votre carte n'encode pas en {} : {e}", spec.codec.name()))?;
-        let lane = Arc::new(Lane { enc, fps: spec.fps, small, beat: AtomicU64::new(u64::MAX), waiting: Default::default(), key: AtomicBool::new(true), stop: AtomicBool::new(false) });
-        let (l, failed) = (lane.clone(), self.failed.clone());
+        let lane = Arc::new(Lane { failed: Box::new(failed), dead: AtomicBool::new(false), enc, fps: spec.fps, small, beat: AtomicU64::new(u64::MAX), waiting: Default::default(), key: AtomicBool::new(true), stop: AtomicBool::new(false) });
+        let l = lane.clone();
         let reader = std::thread::Builder::new().name("encodeur".into()).spawn(move || {
             super::urgent();
             loop {
@@ -495,7 +576,7 @@ impl Capture {
                 }
                 Ok(Some(d)) => {
                     // Sans images B, elles sortent dans l'ordre où elles sont entrées.
-                    let Some((_, pts)) = l.waiting.lock().unwrap().pop_front() else { continue };
+                    let Some((_, pts)) = l.waiting.hold().pop_front() else { continue };
                     let mut s = to_sample(spec.codec, &d);
                     if s.key && s.headers.is_empty() {
                         s.headers = l.enc.headers.clone();
@@ -503,19 +584,19 @@ impl Capture {
                     packet(Picture { pts, sample: Arc::new(s) });
                 }
                 Ok(None) => return,
-                Err(e) => return failed(e),
+                Err(e) => return l.fail(e),
             }
             }
         });
         let reader = reader.map_err(|e| e.to_string())?;
-        self.outputs.lanes.lock().unwrap().push(lane.clone());
+        self.outputs.lanes.hold().push(lane.clone());
         Ok(Branch { lane: Some(lane), view: None, reader: Some(reader) })
     }
 
     /// Petites images pour la fenêtre.
-    pub fn add_preview(&self, size: (u32, u32), fps: u32, frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
-        let v = Arc::new(View { size, fps: AtomicU32::new(fps), frame: Box::new(frame) });
-        self.outputs.views.lock().unwrap().push(v.clone());
+    pub fn add_preview(&self, size: (u32, u32), want: Preview, frame: impl Fn(PreviewFrame) + Send + Sync + 'static) -> Res<Branch> {
+        let v = Arc::new(View { size, fps: AtomicU32::new(want.fps), gpu: want.gpu, frame: Box::new(frame) });
+        self.outputs.views.hold().push(v.clone());
         Ok(Branch { lane: None, view: Some(v), reader: None })
     }
 
@@ -536,10 +617,10 @@ impl Capture {
     pub fn remove(&self, mut b: Branch) {
         let Some(lane) = b.lane.take() else {
             let view = b.view.take();
-            self.outputs.views.lock().unwrap().retain(|v| !view.as_ref().is_some_and(|b| Arc::ptr_eq(v, b)));
+            self.outputs.views.hold().retain(|v| !view.as_ref().is_some_and(|b| Arc::ptr_eq(v, b)));
             return;
         };
-        self.outputs.lanes.lock().unwrap().retain(|l| !Arc::ptr_eq(l, &lane));
+        self.outputs.lanes.hold().retain(|l| !Arc::ptr_eq(l, &lane));
         lane.enc.drain();
         // Si le pilote n'annonce jamais la fin du flux, on ne l'attend pas éternellement.
         let limit = Instant::now() + Duration::from_secs(2);
@@ -556,11 +637,12 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         // Les encodeurs lisent des images de la capture : ils s'arrêtent d'abord.
-        for l in self.outputs.lanes.lock().unwrap().drain(..) {
+        for l in self.outputs.lanes.hold().drain(..) {
             l.stop.store(true, SeqCst);
         }
         self.stop.store(true, SeqCst);
-        if let Some(t) = self.thread.take() {
+        let thread = self.thread.hold().take();
+        if let Some(t) = thread {
             let _ = t.join();
         }
     }
@@ -570,8 +652,8 @@ type Ready = Option<mpsc::Sender<Res<(Info, ID3D11Device)>>>;
 
 /// Une image de sortie que ni la dernière image ni un encodeur n'utilise.
 fn free_slot(lanes: &Mutex<Vec<Arc<Lane>>>, current: Option<usize>) -> Option<usize> {
-    let lanes = lanes.lock().unwrap();
-    let busy: Vec<usize> = lanes.iter().filter(|l| l.small.is_none()).flat_map(|l| l.waiting.lock().unwrap().iter().map(|w| w.0).collect::<Vec<_>>()).collect();
+    let lanes = lanes.hold();
+    let busy: Vec<usize> = lanes.iter().filter(|l| l.small.is_none()).flat_map(|l| l.waiting.hold().iter().map(|w| w.0).collect::<Vec<_>>()).collect();
     (0..RING).find(|i| Some(*i) != current && !busy.contains(i))
 }
 
@@ -592,7 +674,7 @@ unsafe fn run(target: Target, shape: Shape, outputs: &Outputs, stop: &AtomicBool
     let timer = Timer::new()?;
     g.session.StartCapture().ctx("Démarrage de la capture")?;
 
-    let mut previews: Vec<Preview> = vec![];
+    let mut previews: Vec<Small> = vec![];
     let mut held = None;
     let mut slot: Option<usize> = None;
     let mut start = (Instant::now(), now());
@@ -640,7 +722,7 @@ unsafe fn run(target: Target, shape: Shape, outputs: &Outputs, stop: &AtomicBool
             continue;
         };
         if let Some(tx) = ready.take() {
-            let info = Info { width: w, height: h, max_fps: target.refresh(), direct: true };
+            let info = Info { width: w, height: h, source_height: g.size.Height as u32, max_fps: target.refresh(), direct: true };
             let _ = tx.send(Ok((info, g.dev.clone())));
             start = (Instant::now(), now());
         }
@@ -649,19 +731,21 @@ unsafe fn run(target: Target, shape: Shape, outputs: &Outputs, stop: &AtomicBool
         let due = (start.0.elapsed().as_secs_f64() * fps as f64 + 0.1) as u64;
         if due >= tick {
             let pts = start.1 + (due as i128 * 1_000_000_000 / fps as i128) as i64;
-            for l in lanes.lock().unwrap().iter() {
-                l.send(&conv.outs[cur].0, cur, pts, due * l.fps as u64 / fps as u64)?;
+            for l in lanes.hold().iter().filter(|l| !l.dead.load(SeqCst)) {
+                if let Err(e) = l.send(&conv.outs[cur].0, cur, pts, due * l.fps as u64 / fps as u64) {
+                    l.fail(e);
+                }
             }
             tick = due + 1;
-            let views = outputs.views.lock().unwrap().clone();
+            let views = outputs.views.hold().clone();
             previews.retain(|p| views.iter().any(|v| Arc::ptr_eq(v, &p.view)));
             for v in views {
                 if !previews.iter().any(|p| Arc::ptr_eq(&v, &p.view)) {
-                    match Preview::new(&g, w, h, v.clone()) {
+                    match Small::new(&g, w, h, v.clone()) {
                         Ok(p) => previews.push(p),
                         Err(e) => {
                             log!("pas d'aperçu : {e}");
-                            outputs.views.lock().unwrap().retain(|x| !Arc::ptr_eq(x, &v));
+                            outputs.views.hold().retain(|x| !Arc::ptr_eq(x, &v));
                         }
                     }
                 }
@@ -681,6 +765,12 @@ unsafe fn run(target: Target, shape: Shape, outputs: &Outputs, stop: &AtomicBool
 }
 
 impl Lane {
+    fn fail(&self, e: String) {
+        if !self.dead.swap(true, SeqCst) {
+            (self.failed)(e);
+        }
+    }
+
     /// `beat` : numéro de l'image à la cadence de cet encodeur. Une seule passe par numéro.
     unsafe fn send(&self, from: &ID3D11Texture2D, mut slot: usize, pts: i64, beat: u64) -> Res<()> {
         if self.beat.swap(beat, SeqCst) == beat {
@@ -688,14 +778,14 @@ impl Lane {
         }
         let mut texture = from.clone();
         if let Some(c) = &self.small {
-            let busy: Vec<usize> = self.waiting.lock().unwrap().iter().map(|w| w.0).collect();
-            let mut c = c.lock().unwrap();
+            let busy: Vec<usize> = self.waiting.hold().iter().map(|w| w.0).collect();
+            let mut c = c.hold();
             let Some(free) = (0..c.outs.len()).find(|i| !busy.contains(i)) else { return Ok(()) };
             c.run(from, free)?;
             (texture, slot) = (c.outs[free].0.clone(), free);
         }
         {
-            let mut w = self.waiting.lock().unwrap();
+            let mut w = self.waiting.hold();
             if w.len() >= MAX_IN_FLIGHT {
                 return Ok(());
             }
@@ -705,11 +795,28 @@ impl Lane {
         let key = self.key.swap(false, SeqCst);
         let sent = self.enc.submit(texture.as_raw(), pts / 100, key);
         if !matches!(sent, Ok(true)) {
-            self.waiting.lock().unwrap().pop_back();
+            self.waiting.hold().pop_back();
             if key {
                 self.key.store(true, SeqCst);
             }
         }
         sent.map(|_| ())
+    }
+}
+
+/// Nom de la carte reliée à l'écran principal, et formats que son encodeur accepte.
+pub fn card() -> Res<(String, Vec<Codec>)> {
+    unsafe {
+        let adapter = adapter_for(Target::primary().monitor())?;
+        let d = adapter.GetDesc1().ctx("Carte graphique")?;
+        let end = d.Description.iter().position(|c| *c == 0).unwrap_or(128);
+        let name = String::from_utf16_lossy(&d.Description[..end]);
+        let mut dev = None;
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None)
+            .ctx("Direct3D 11")?;
+        let dev: ID3D11Device = dev.ok_or("Direct3D")?;
+        let spec = |codec| EncoderSpec { codec, rate: Rate::Quality(21), fps: 60, max_height: None, key_seconds: 2 };
+        let good = |c: &Codec| Encoder::new(dev.as_raw(), &spec(*c), 1920, 1080).inspect_err(|e| log!("{} : {e}", c.name())).is_ok();
+        Ok((name, Codec::ALL.into_iter().filter(good).collect()))
     }
 }

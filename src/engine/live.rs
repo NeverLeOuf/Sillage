@@ -3,6 +3,7 @@
 //! L'envoi a son propre fil : une connexion lente ne bloque ni la capture ni l'enregistrement.
 //! Si elle ne suit plus, on saute jusqu'à la prochaine image clé, puis on reprend.
 
+use crate::hold::Hold;
 use super::api::{Service, Settings, Stream, StreamStatus};
 use super::audio::Block;
 use super::output::{Format, Packet, Picture};
@@ -156,7 +157,7 @@ impl Live {
     }
 
     fn push(&self, p: Packet) {
-        let mut s = self.shared.0.lock().unwrap();
+        let mut s = self.shared.0.hold();
         if s.status != StreamStatus::Live {
             return;
         }
@@ -179,7 +180,7 @@ impl Live {
     }
 
     pub fn status(&self, out: &mut Stream) {
-        let mut s = self.shared.0.lock().unwrap();
+        let mut s = self.shared.0.hold();
         while s.sent.front().is_some_and(|x| x.0.elapsed() > Duration::from_secs(3)) {
             s.sent.pop_front();
         }
@@ -190,13 +191,13 @@ impl Live {
 
     /// Raison de l'arrêt définitif, s'il y en a une.
     pub fn ended(&self) -> Option<String> {
-        self.shared.0.lock().unwrap().ended.clone()
+        self.shared.0.hold().ended.clone()
     }
 
     pub fn stop(&self) {
-        self.shared.0.lock().unwrap().stop = true;
+        self.shared.0.hold().stop = true;
         self.shared.1.notify_all();
-        let thread = self.thread.lock().unwrap().take();
+        let thread = self.thread.hold().take();
         // Un serveur muet ne doit pas bloquer le moteur : le fil finit seul s'il tarde.
         if let Some(t) = thread {
             let limit = Instant::now() + Duration::from_secs(2);
@@ -222,7 +223,7 @@ fn run(shared: &(Mutex<Shared>, Condvar), target: &Target, format: &Format, kbps
     for turn in 0.. {
         let url = &target.urls[turn % target.urls.len()];
         let r = publish(shared, url, &target.key, format, kbps);
-        let mut s = shared.0.lock().unwrap();
+        let mut s = shared.0.hold();
         let was_live = s.status == StreamStatus::Live;
         s.queue.clear();
         s.need_key = true;
@@ -312,7 +313,7 @@ fn proto(e: impl std::fmt::Debug) -> Stop {
 
 #[allow(clippy::too_many_arguments)]
 fn talk(shared: &(Mutex<Shared>, Condvar), w: &mut dyn Wire, raw: &TcpStream, a: &Address, key: &str, f: &Format, kbps: u32) -> Result<(), Stop> {
-    let stopped = || shared.0.lock().unwrap().stop;
+    let stopped = || shared.0.hold().stop;
     let mut buf = [0u8; 8192];
     let mut hs = Handshake::new(PeerType::Client);
     w.write_all(&hs.generate_outbound_p0_and_p1().map_err(proto)?).map_err(cut)?;
@@ -402,7 +403,7 @@ fn talk(shared: &(Mutex<Shared>, Condvar), w: &mut dyn Wire, raw: &TcpStream, a:
     send(w, r)?;
     w.flush().map_err(cut)?;
     {
-        let mut s = shared.0.lock().unwrap();
+        let mut s = shared.0.hold();
         s.status = StreamStatus::Live;
         s.since.get_or_insert_with(Instant::now);
     }
@@ -414,7 +415,7 @@ fn talk(shared: &(Mutex<Shared>, Condvar), w: &mut dyn Wire, raw: &TcpStream, a:
     let mut checked = Instant::now();
     loop {
         let next = {
-            let mut s = shared.0.lock().unwrap();
+            let mut s = shared.0.hold();
             if s.stop {
                 break;
             }
@@ -450,7 +451,7 @@ fn talk(shared: &(Mutex<Shared>, Condvar), w: &mut dyn Wire, raw: &TcpStream, a:
             w.flush().map_err(cut)?;
         }
         if sent > 0 {
-            shared.0.lock().unwrap().sent.push_back((Instant::now(), sent));
+            shared.0.hold().sent.push_back((Instant::now(), sent));
         }
         if checked.elapsed() > Duration::from_millis(500) {
             checked = Instant::now();
@@ -495,4 +496,34 @@ fn video_tag(c: Codec, key: bool, config: bool, data: &[u8]) -> Vec<u8> {
     };
     v.extend_from_slice(data);
     v
+}
+
+/// Débit d'envoi, en kbit/s, vers le serveur de mesure public de Cloudflare. Dure 8 secondes au plus.
+pub fn measure_upload() -> Result<u32, String> {
+    measure(&Address { tls: true, host: "speed.cloudflare.com".into(), port: 443, app: "__up".into() }, Duration::from_secs(8))
+}
+
+fn measure(a: &Address, long: Duration) -> Result<u32, String> {
+    const MAX: usize = 400_000_000;
+    let (mut w, _raw) = connect(a)?;
+    let lost = |e: std::io::Error| format!("la mesure s'est interrompue ({e})");
+    let head = format!(
+        "POST /{}?bytes={MAX} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {MAX}\r\nConnection: close\r\n\r\n",
+        a.app, a.host
+    );
+    w.write_all(head.as_bytes()).map_err(lost)?;
+    let piece = vec![0u8; 64 << 10];
+    let start = Instant::now();
+    // La première seconde remplit les tampons du système et lance la connexion : elle ne compte pas.
+    let mut from: Option<(Instant, usize)> = None;
+    let mut sent = 0;
+    while sent < MAX && start.elapsed() < long {
+        w.write_all(&piece).map_err(lost)?;
+        sent += piece.len();
+        if from.is_none() && start.elapsed() > Duration::from_secs(1) {
+            from = Some((Instant::now(), sent));
+        }
+    }
+    let (t, before) = from.unwrap_or((start, 0));
+    Ok(((sent - before) as f64 * 8.0 / 1000.0 / t.elapsed().as_secs_f64().max(0.001)) as u32)
 }

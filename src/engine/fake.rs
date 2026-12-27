@@ -1,5 +1,6 @@
 //! Moteur simulé, pour l'interface et ses captures d'écran.
 
+use crate::hold::Hold;
 use super::api::*;
 use super::modes::{self, Pc};
 use super::{Engine, Msg};
@@ -12,16 +13,16 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let gpu = Gpu { name: "AMD Radeon RX 7900 XTX".into(), codecs: Codec::ALL.into(), problem: None };
     let first = State { keys: Settings::default().keys, free_disk: Some(412_000_000_000), gpu: Some(gpu), voice_found: Some("discord".into()), ..Default::default() };
     let state = Arc::new(Mutex::new(first));
-    plan(&mut state.lock().unwrap());
+    plan(&mut state.hold());
     let shared = state.clone();
-    let preview: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
+    let preview: Arc<Mutex<Option<Arc<PreviewFrame>>>> = Default::default();
     let (images, mut n) = (preview.clone(), 0);
     std::thread::spawn(move || loop {
         let cmd = rx.recv_timeout(Duration::from_millis(33));
         if matches!(cmd, Err(mpsc::RecvTimeoutError::Disconnected)) {
             return;
         }
-        let mut s = shared.lock().unwrap();
+        let mut s = shared.hold();
         let asked = cmd.is_ok();
         if let Ok(Msg::User(c)) = cmd {
             apply(&mut s, c);
@@ -60,7 +61,10 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
         s.stats = (live || s.preview).then_some(Stats { cpu: 0.6, encoder: Some(9.0), fps: s.settings.fps as f32 });
         drop(s);
         n += 1;
-        *images.lock().unwrap() = watch.then(|| Arc::new(picture(n)));
+        *images.hold() = watch.then(|| {
+            let t = picture(n);
+            Arc::new(PreviewFrame { width: t.width, height: t.height, image: PreviewImage::Cpu(Arc::new(t)) })
+        });
         if live || asked || watch {
             on_change();
         }

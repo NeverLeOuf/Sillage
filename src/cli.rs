@@ -91,7 +91,7 @@ fn engine_script(words: impl Iterator<Item = String>) {
             "sans-clips" => Command::SetReplay(false),
             "clip" => Command::SaveClip(None),
             "clip-court" => Command::SaveClip(Some(2)),
-            "apercu" => Command::SetPreview(Some(30)),
+            "apercu" => Command::SetPreview(Some(Preview { fps: 30, gpu: false })),
             "sans-apercu" => Command::SetPreview(None),
             "sons" => Command::ListSound,
             "pause" => Command::Pause(true),
@@ -101,12 +101,13 @@ fn engine_script(words: impl Iterator<Item = String>) {
             "muet" => Command::MuteMic(true),
             "cameras" => Command::ListCameras,
             "scene-suivante" => Command::SetScene((set.scene + 1) % set.scenes.len()),
+            "debit-internet" => Command::TestUpload,
             "essai-stream" => Command::TestStream,
             "test" => Command::Check,
             "stream" => Command::StartStream,
             "fin-stream" => Command::StopStream,
             w if w.starts_with("image=") => {
-                if let Some(t) = e.preview() {
+                if let Some(PreviewImage::Cpu(t)) = e.preview().as_ref().map(|f| &f.image) {
                     let mut ppm = format!("P6 {} {} 255\n", t.width, t.height).into_bytes();
                     ppm.extend(t.rgba.chunks(4).flat_map(|p| &p[..3]));
                     let _ = std::fs::write(&w[6..], ppm);
@@ -119,9 +120,16 @@ fn engine_script(words: impl Iterator<Item = String>) {
                     let s = e.state();
                     println!("aperçu {:?}, micros {:?}, programmes {:?}", e.preview(), s.mics, s.sound_apps);
                     println!("{:?}\n  {:?}\n  {:?}\n  {:?}\n  niveaux {:.2?}, {:?}, alerte {:?}", s.source, s.recording, s.replay, s.stream, s.levels, s.stats, s.alert);
+                    println!("  {:?}\n  {:?}\n  {:?}\n  {:?}", s.gpu, s.modes, s.stream_plan, s.upload);
                     continue;
                 }
+                if ["codec=", "debit=", "hauteur=", "fps="].iter().any(|k| w.starts_with(k)) {
+                    set.mode = Mode::Custom;
+                }
                 match w.split_once('=') {
+                    Some(("mode", v)) => {
+                        set.mode = Mode::ALL.into_iter().find(|m| format!("{m:?}").to_lowercase() == v).unwrap_or(Mode::Custom);
+                    }
                     Some(("codec", v)) => set.codec = Codec::parse(v).unwrap_or(set.codec),
                     Some(("debit", v)) => (set.quality, set.record_kbps) = (Quality::Custom, v.parse().unwrap_or(set.record_kbps)),
                     Some(("hauteur", v)) => set.max_height = v.parse().ok(),

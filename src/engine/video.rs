@@ -20,12 +20,16 @@ pub struct EncoderSpec {
     pub fps: u32,
     /// Hauteur voulue si elle est plus petite que celle de la capture.
     pub max_height: Option<u32>,
+    /// Écart entre deux images clés.
+    pub key_seconds: u32,
 }
 
 #[derive(Clone, Debug)]
 pub struct Info {
     pub width: u32,
     pub height: u32,
+    /// Avant réduction.
+    pub source_height: u32,
     pub max_fps: Option<f64>,
     pub direct: bool,
 }

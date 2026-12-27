@@ -1,6 +1,7 @@
 //! Sorties communes à Windows et à Linux : fichier vidéo et mémoire des clips.
 //! Elles reçoivent des images et des blocs déjà encodés ; rien n'est encodé deux fois.
 
+use crate::hold::Hold;
 use super::audio::Block;
 use super::platform::disk;
 use crate::bits::{Codec, Sample};
@@ -198,7 +199,7 @@ impl FileOutput {
                 m.write(&p).map_err(|e| e.to_string())?;
                 count.store(m.bytes(), std::sync::atomic::Ordering::Relaxed);
             }
-            let list = list.lock().unwrap().clone();
+            let list = list.hold().clone();
             m.finish(list).map_err(|e| e.to_string())
         });
         Ok(FileOutput { path, tx: Some(tx), bytes, marks, thread: Some(thread) })

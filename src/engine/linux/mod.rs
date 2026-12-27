@@ -6,10 +6,12 @@ pub mod desktop;
 pub mod disk;
 mod portal;
 pub mod remote;
+pub mod share;
 pub mod sound;
 pub mod video;
 
-use super::api::{Choice, SourceKind, Thumbnail};
+use super::api::{self, Choice, SourceKind, Thumbnail};
+use crate::bits::Codec;
 use super::core::SavedSource;
 use super::video::Shape;
 use portal::Portal;
@@ -91,4 +93,23 @@ pub fn describe(mut line: impl FnMut(String)) {
     if let Ok(g) = video::Gpu::find() {
         line(format!("Carte AMD, {}", g.node));
     }
+}
+
+/// La carte qui filmera, et ce qu'elle sait encoder.
+pub fn gpu() -> api::Gpu {
+    let found = video::init().and_then(|_| video::Gpu::find());
+    let g = match found {
+        Ok(g) => g,
+        Err(e) => return api::Gpu { problem: Some(format!("Sillage ne peut pas filmer sur ce PC : {e}.")), ..Default::default() },
+    };
+    let codecs: Vec<Codec> = Codec::ALL.into_iter().filter(|c| g.supports(*c)).collect();
+    let problem = codecs.is_empty().then(|| "La carte n'annonce aucun encodeur vidéo : vérifiez que « mesa » et « libva » sont à jour.".into());
+    api::Gpu { name: g.name(), codecs, problem }
+}
+
+/// Plus grand écran branché, d'après le noyau.
+pub fn screen_height() -> Option<u32> {
+    let modes = std::fs::read_dir("/sys/class/drm").ok()?.flatten().filter_map(|e| std::fs::read_to_string(e.path().join("modes")).ok());
+    // La première ligne est la définition préférée de l'écran, par exemple « 1920x1080 ».
+    modes.filter_map(|m| m.lines().next()?.split_once('x')?.1.trim_end_matches('i').parse().ok()).max()
 }

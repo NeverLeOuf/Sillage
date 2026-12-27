@@ -10,11 +10,12 @@ pub mod disk;
 pub mod compose;
 mod keys;
 pub mod remote;
+pub mod share;
 pub mod sound;
 mod target;
 pub mod video;
 
-use super::api::{Choice, SourceKind, Thumbnail};
+use super::api::{self, Choice, SourceKind, Thumbnail};
 use super::core::SavedSource;
 use super::video::Shape;
 use std::os::windows::process::CommandExt;
@@ -127,4 +128,19 @@ pub fn parse_reg(text: &str) -> Option<String> {
 
 pub fn encoder_seconds() -> Option<f64> {
     None
+}
+
+/// La carte qui filmera, et ce qu'elle sait encoder.
+pub fn gpu() -> api::Gpu {
+    com();
+    let (name, codecs) = match video::card() {
+        Ok(c) => c,
+        Err(e) => return api::Gpu { problem: Some(format!("Sillage ne peut pas filmer sur ce PC : {e}.")), ..Default::default() },
+    };
+    let problem = codecs.is_empty().then(|| format!("Sillage ne gère que les cartes AMD pour l'instant, avec leur pilote à jour. Carte trouvée : {name}."));
+    api::Gpu { name, codecs, problem }
+}
+
+pub fn screen_height() -> Option<u32> {
+    Target::primary().height()
 }

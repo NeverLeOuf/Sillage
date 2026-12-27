@@ -86,7 +86,7 @@ impl App {
             if new || self.state.preview && self.capture.rate != rate {
                 self.capture.asked.get_or_insert_with(Instant::now);
                 self.capture.rate = rate;
-                self.send(Command::SetPreview(rate));
+                self.send(Command::SetPreview(rate.map(|fps| Preview { fps, gpu: false })));
             }
             return;
         }
@@ -179,7 +179,10 @@ impl App {
 
     fn preview(&mut self, ui: &mut Ui) {
         let area = ui.available_rect_before_wrap().shrink2(vec2(12.0, 0.0));
-        let live = self.state.preview.then(|| self.engine.preview()).flatten();
+        let live = self.state.preview.then(|| self.engine.preview()).flatten().and_then(|f| match &f.image {
+            PreviewImage::Cpu(t) => Some(t.clone()),
+            PreviewImage::Gpu(_) => None,
+        });
         let still = self.state.source.as_ref().and_then(|s| s.thumbnail.clone());
         // En veille, la dernière image vue vaut mieux que celle du début.
         let last = self.capture.shown.clone().filter(|_| self.state.source.is_some());
