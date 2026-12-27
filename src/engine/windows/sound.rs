@@ -250,11 +250,16 @@ impl Ear {
     }
 
     unsafe fn drain(&self, track: Track, sink: &Sink) -> windows::core::Result<()> {
-        // Les paquets en attente se suivent : le dernier finit maintenant.
+        // Les paquets en attente se suivent : le dernier finit maintenant, ou à l'heure que donne Windows.
         let mut pcm: Vec<f32> = vec![];
+        let mut end = now();
         while self.capture.GetNextPacketSize()? > 0 {
-            let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0, 0);
-            self.capture.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
+            let (mut p, mut n, mut flags, mut at) = (std::ptr::null_mut(), 0, 0, 0u64);
+            self.capture.GetBuffer(&mut p, &mut n, &mut flags, None, Some(&mut at))?;
+            let exact = at as i64 * 100 + n as i64 * 1_000_000_000 / 48_000;
+            // Absente de certaines écoutes : on garde alors l'heure de lecture.
+            let sure = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 && (exact - now()).abs() < 200_000_000;
+            end = if sure { exact } else { now() };
             if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null() {
                 pcm.resize(pcm.len() + n as usize * 2, 0.0);
             } else {
@@ -263,7 +268,7 @@ impl Ear {
             self.capture.ReleaseBuffer(n)?;
         }
         if !pcm.is_empty() {
-            sink(track, now() - pcm.len() as i64 / 2 * 1_000_000_000 / 48_000, &pcm);
+            sink(track, end - pcm.len() as i64 / 2 * 1_000_000_000 / 48_000, &pcm);
         }
         Ok(())
     }

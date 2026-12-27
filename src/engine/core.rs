@@ -851,14 +851,18 @@ impl Core {
         let (m, s, hub) = (mixer.clone(), stop.clone(), self.hub.clone());
         let mix = std::thread::Builder::new().name("mélange".into()).spawn(move || {
             while !s.load(Ordering::Relaxed) {
-                let next = m.lock().unwrap().pull(sound::now());
+                let (next, wait) = {
+                    let (mut m, now) = (m.lock().unwrap(), sound::now());
+                    (m.pull(now), m.wait(now))
+                };
                 match next {
                     Some((pts, pcm)) => {
                         let blocks = tracks.encode(pts, &pcm);
                         let mut hub = hub.lock().unwrap();
                         blocks.into_iter().for_each(|b| hub.audio(b));
                     }
-                    None => std::thread::sleep(Duration::from_millis(10)),
+                    // Réveillé une fois par bloc, pas plus.
+                    None => std::thread::sleep(wait),
                 }
             }
         });

@@ -18,8 +18,12 @@ pub const BLOCK: usize = 1024;
 const LATENCY: i64 = RATE * 120 / 1000;
 /// Après la touche « parler » relâchée : le son en attente, puis la fin du dernier mot.
 pub const MIC_TAIL: i64 = 270_000_000;
-/// Écart au-delà duquel une source est recalée au lieu d'être supposée continue.
+/// Écart mesuré au-delà duquel une source est recalée d'un coup.
 const SLIP: i64 = RATE * 30 / 1000;
+/// Écart au-delà duquel la source s'est vraiment interrompue. En dessous, c'est une livraison en retard.
+const JUMP: i64 = RATE * 100 / 1000;
+/// Durée d'une mesure de l'écart.
+const WINDOW: i64 = RATE;
 
 /// Ce qu'il faut écouter. Mêmes sens que dans les réglages.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -69,30 +73,95 @@ pub struct Block {
     pub data: Arc<[u8]>,
 }
 
+/// Échantillons d'une source, ramenés à l'horloge du système.
+///
+/// Une carte son n'avance jamais exactement comme cette horloge : au bout d'une heure, l'écart se compte en
+/// centaines de millisecondes. Au lieu de couper ou d'ajouter du son de temps en temps, ce qui claque, on
+/// étire la source en continu de quelques millionièmes, ce qui ne s'entend pas.
 #[derive(Default)]
 struct Ring {
     /// Position, en échantillons, du premier élément.
     start: i64,
     data: VecDeque<[f32; 2]>,
+    /// Les trois derniers échantillons reçus, pour l'interpolation.
+    past: [[f32; 2]; 3],
+    /// Avancée entre deux échantillons reçus, de 0 à 1.
+    phase: f64,
+    /// Échantillons reçus pour chaque échantillon rendu, moins un.
+    speed: f64,
+    /// Part de `speed` qui compense la dérive constante de la carte.
+    drift: f64,
+    /// Plus petit retard vu depuis `since` : la livraison peut traîner, jamais arriver en avance.
+    low: Option<i64>,
+    since: i64,
+    /// Faux tant que la première mesure n'a pas donné la vraie position de la source.
+    placed: bool,
 }
 
 impl Ring {
     fn push(&mut self, at: i64, samples: &[f32]) {
         let end = self.start + self.data.len() as i64;
-        if self.data.is_empty() {
-            self.start = at;
-        } else if at - end > SLIP {
-            self.data.extend(std::iter::repeat_n([0.0; 2], (at - end).min(RATE) as usize));
-        } else if end - at > SLIP {
-            // Source en avance sur l'horloge : on retire le trop-plein.
-            let extra = (end - at).min(self.data.len() as i64) as usize;
-            self.data.truncate(self.data.len() - extra);
+        let late = at - end;
+        if self.data.is_empty() || late.abs() > JUMP {
+            // Début, ou vraie coupure de la source.
+            if self.data.is_empty() {
+                self.start = at;
+            } else {
+                self.shift(late);
+            }
+            (self.phase, self.speed, self.low, self.since, self.placed) = (0.0, self.drift, None, at, false);
+        } else {
+            self.low = Some(self.low.map_or(late, |l| l.min(late)));
+            if at - self.since >= if self.placed { WINDOW } else { WINDOW / 4 } {
+                self.steer(at);
+            }
         }
-        self.data.extend(samples.chunks_exact(2).map(|s| [s[0], s[1]]));
+        for s in samples.chunks_exact(2) {
+            self.add([s[0], s[1]]);
+        }
         while self.data.len() as i64 > 2 * RATE {
             self.data.pop_front();
             self.start += 1;
         }
+    }
+
+    /// Une fois par seconde, corrige la vitesse d'après le retard mesuré.
+    fn steer(&mut self, at: i64) {
+        let Some(late) = self.low.take() else { return };
+        self.since = at;
+        if late.abs() > if self.placed { SLIP } else { RATE / 1000 } {
+            // Trop loin pour être rattrapé en douceur.
+            self.shift(late);
+        } else {
+            // En retard, il faut rendre plus d'échantillons qu'on en reçoit, donc avancer moins vite.
+            self.drift = (self.drift - late as f64 * 3e-3 / RATE as f64).clamp(-1e-3, 1e-3);
+            self.speed = (self.drift - late as f64 * 0.1 / RATE as f64).clamp(-3e-3, 3e-3);
+        }
+        self.placed = true;
+    }
+
+    /// Ajoute du silence, ou retire les derniers échantillons.
+    fn shift(&mut self, by: i64) {
+        if by > 0 {
+            self.data.extend(std::iter::repeat_n([0.0; 2], by.min(RATE) as usize));
+        } else {
+            self.data.truncate((self.data.len() as i64 + by).max(0) as usize);
+        }
+    }
+
+    fn add(&mut self, s: [f32; 2]) {
+        let [a, b, c] = self.past;
+        self.past = [b, c, s];
+        while self.phase < 1.0 {
+            let t = self.phase as f32;
+            // Courbe passant par les échantillons (Catmull-Rom). À phase nulle, le son est rendu tel quel.
+            self.data.push_back(std::array::from_fn(|i| {
+                let (a, b, c, d) = (a[i], b[i], c[i], s[i]);
+                b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+            }));
+            self.phase += 1.0 + self.speed;
+        }
+        self.phase -= 1.0;
     }
 
     fn read(&mut self, at: i64, out: &mut [[f32; 2]; BLOCK]) {
@@ -146,6 +215,12 @@ impl Mixer {
     pub fn push(&mut self, track: Track, pts: i64, samples: &[f32]) {
         let at = self.index(pts);
         self.rings[track as usize].push(at, samples);
+    }
+
+    /// Temps avant le prochain bloc.
+    pub fn wait(&self, now: i64) -> std::time::Duration {
+        let left = self.next + BLOCK as i64 + LATENCY - self.index(now);
+        std::time::Duration::from_micros((left.max(0) * 1_000_000 / RATE) as u64 + 500)
     }
 
     /// Rend le prochain bloc s'il est complet : sa date, le mélange, puis chaque piste.

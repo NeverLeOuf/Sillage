@@ -289,7 +289,10 @@ fn capture(core: &pw::core::CoreRc, track: Track, mic: Option<&str>, sink: Sink)
                 *o = f32::from_le_bytes([i[0], i[1], i[2], i[3]]);
                 n += 1;
             }
-            let at = now() - n as i64 / 2 * 1_000_000_000 / 48_000;
+            // Heure du cycle de PipeWire, et non celle où ce fil a enfin pu tourner.
+            let (now, cycle) = (now(), s.time().map_or(0, |t| t.now()));
+            let end = if (0..200_000_000).contains(&(now - cycle)) { cycle } else { now };
+            let at = end - n as i64 / 2 * 1_000_000_000 / 48_000;
             sink(track, at, &pcm[..n]);
         })
         .register()?;

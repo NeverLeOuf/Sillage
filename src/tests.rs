@@ -371,3 +371,44 @@ fn lossless_cut() {
         assert!(crate::cut::cut(from.as_ref(), to.as_ref(), 2.0, 1.0).is_err());
     }
 }
+
+/// De longues heures d'une carte son qui avance de 0,01 %, livrée avec de la gigue et des retards.
+/// La voix ne doit ni se décaler de l'image, ni claquer.
+#[test]
+fn long_session_sound() {
+    use crate::engine::{api::*, audio::*};
+    let on = [AudioTrack { enabled: true, volume: 1.0 }; 3];
+    let hours: i64 = std::env::var("HEURES").ok().and_then(|h| h.parse().ok()).unwrap_or(1);
+    for ppm in [100.0, -100.0] {
+        let mut m = Mixer::new(0, on);
+        let turn = std::f64::consts::TAU;
+        // Vraie durée d'un échantillon de cette carte.
+        let real = 1.0 / (48_000.0 * (1.0 + ppm * 1e-6));
+        let (mut n, mut clicks, mut worst, mut last, mut seed) = (0i64, 0, 0f64, [0f32; 2], 1u32);
+        for i in 0..hours * 360_000 {
+            // Un signal dont la phase donne l'heure exacte où il a été joué.
+            let pcm: Vec<f32> = (0..480).flat_map(|k| [200.0, 12.5].map(|hz| ((n + k) as f64 * real * hz * turn).sin() as f32 * 0.5)).collect();
+            n += 480;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let jitter = (seed >> 16) as i64 % 8_000_000 + if i % 3_000 == 1_500 { 45_000_000 } else { 0 };
+            let end = (n as f64 * real * 1e9) as i64;
+            m.push(Track::Mic, end + jitter - 10_000_000, &pcm);
+            while let Some((pts, out)) = m.pull(end) {
+                for (k, s) in out[2].iter().enumerate() {
+                    // Une sinusoïde ne peut pas changer plus vite que ceci.
+                    let bend = (s[0] - 2.0 * last[1] + last[0]).abs();
+                    clicks += (pts > 1_000_000_000 && bend > 0.01) as u32;
+                    last = [last[1], s[0]];
+                    if k == 0 && pts > 60_000_000_000 {
+                        // Quart de période : 960 échantillons à 12,5 Hz.
+                        let phase = (out[2][0][1] as f64).atan2(out[2][960][1] as f64) / turn - pts as f64 / 1e9 * 12.5;
+                        let off = phase.rem_euclid(1.0);
+                        worst = worst.max(off.min(1.0 - off) * 80.0);
+                    }
+                }
+            }
+        }
+        println!("{ppm:+} ppm, {hours} h : {clicks} cassures, décalage {worst:.2} ms au pire");
+        assert!(std::env::var_os("ANCIEN").is_some() || (clicks == 0 && worst < 3.0));
+    }
+}
