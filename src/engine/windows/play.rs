@@ -186,7 +186,7 @@ impl Aac {
                     let (mut p, mut n) = (std::ptr::null_mut(), 0);
                     b.Lock(&mut p, None, Some(&mut n))?;
                     let data = std::slice::from_raw_parts(p, n as usize);
-                    pcm.extend(data.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+                    pcm.extend(data.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])));
                     b.Unlock()?;
                 }
                 (Err(e), _) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(pcm),

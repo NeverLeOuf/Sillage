@@ -5,6 +5,7 @@ use super::theme::{self, icon};
 use super::widgets::*;
 use super::{system, thumbs, App};
 use crate::engine::api::Command;
+use crate::engine::play::strip;
 use eframe::egui::{self, vec2, Align, Button, Color32, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ pub struct Videos {
     /// Dossier et dernières vidéos au moment de la lecture : s'ils changent, on relit.
     read_for: Option<[Option<PathBuf>; 5]>,
     reading: Option<mpsc::Receiver<Vec<Video>>>,
+    /// Vidéos dont la vignette vient d'être faite.
+    drawn: Option<mpsc::Receiver<PathBuf>>,
     search: String,
     filter: Filter,
     renaming: Option<(PathBuf, String)>,
@@ -152,14 +155,31 @@ impl App {
         if let Some(list) = v.reading.as_ref().and_then(|r| r.try_recv().ok()) {
             (v.list, v.reading) = (list, None);
         }
+        for path in v.drawn.iter().flat_map(|d| d.try_iter()) {
+            v.list.iter_mut().filter(|x| x.path == path).for_each(|x| x.image = Image::Unread);
+        }
         if v.reading.is_none() && v.read_for.as_ref() != Some(&now) {
             v.read_for = Some(now);
             let (tx, rx) = mpsc::channel();
-            v.reading = Some(rx);
+            let (done, drawn) = mpsc::channel();
+            (v.reading, v.drawn) = (Some(rx), Some(drawn));
             let (ctx, busy) = (ctx.clone(), self.state.recording.as_ref().map(|r| r.path.clone()));
             std::thread::spawn(move || {
-                let _ = tx.send(read(&folder, busy));
+                let list = read(&folder, busy);
+                let bare: Vec<PathBuf> = list.iter().filter(|v| !thumbs::exists(&v.path)).map(|v| v.path.clone()).collect();
+                let _ = tx.send(list);
                 ctx.request_repaint();
+                // Coupes et versions légères n'ont pas encore de vignette. On s'arrête si la liste est relue.
+                for path in bare {
+                    let made = strip(&path, 1, 270, |t| {
+                        thumbs::save(&path, &t);
+                        true
+                    });
+                    if made.is_ok() && done.send(path).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
             });
         }
     }

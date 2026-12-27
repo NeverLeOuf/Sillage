@@ -15,7 +15,7 @@ fn file(video: &Path) -> Option<PathBuf> {
 /// Une vignette manquante n'est pas grave : la vidéo s'affiche sans image.
 pub fn save(video: &Path, t: &Thumbnail) {
     let Some(path) = file(video) else { return };
-    let rgb = t.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let rgb = t.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
     let Some(full) = RgbImage::from_raw(t.width, t.height, rgb) else { return };
     let height = (t.height * 480 / t.width.max(1)).max(1);
     let small = imageops::resize(&full, 480, height, imageops::FilterType::Triangle);
@@ -27,6 +27,10 @@ pub fn save(video: &Path, t: &Thumbnail) {
     if write().is_none() {
         crate::log!("vignette non enregistrée : {}", path.display());
     }
+}
+
+pub fn exists(video: &Path) -> bool {
+    file(video).is_some_and(|f| f.exists())
 }
 
 pub fn load(video: &Path) -> Option<ColorImage> {

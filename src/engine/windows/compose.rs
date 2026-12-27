@@ -56,7 +56,7 @@ impl Canvas {
         }
         // Direct2D attend des couleurs déjà multipliées par l'opacité.
         let mut px = t.rgba.clone();
-        for p in px.chunks_exact_mut(4).filter(|p| p[3] < 255) {
+        for p in px.as_chunks_mut::<4>().0.iter_mut().filter(|p| p[3] < 255) {
             (0..3).for_each(|i| p[i] = (p[i] as u32 * p[3] as u32 / 255) as u8);
         }
         let p = format(DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BITMAP_OPTIONS_NONE);

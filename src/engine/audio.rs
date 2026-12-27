@@ -116,7 +116,7 @@ impl Ring {
                 self.steer(at);
             }
         }
-        for s in samples.chunks_exact(2) {
+        for s in samples.as_chunks::<2>().0.iter() {
             self.add([s[0], s[1]]);
         }
         while self.data.len() as i64 > 2 * RATE {

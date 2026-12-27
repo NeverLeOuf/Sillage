@@ -285,7 +285,7 @@ fn capture(core: &pw::core::CoreRc, track: Track, mic: Option<&str>, sink: Sink)
             // Tampon fixe : ce fil est en temps réel, il ne doit rien allouer.
             let mut pcm = [0f32; 16384];
             let mut n = 0;
-            for (o, i) in pcm.iter_mut().zip(bytes.chunks_exact(4)) {
+            for (o, i) in pcm.iter_mut().zip(bytes.as_chunks::<4>().0.iter()) {
                 *o = f32::from_le_bytes([i[0], i[1], i[2], i[3]]);
                 n += 1;
             }

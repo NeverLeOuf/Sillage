@@ -337,7 +337,7 @@ unsafe fn map(ctx: &ID3D11DeviceContext, t: &ID3D11Texture2D, flags: u32, f: imp
     let (w, h, stride) = (d.Width as usize, d.Height as usize, m.RowPitch as usize);
     let mut t2 = f(std::slice::from_raw_parts(m.pData as *const u8, stride * (h - 1) + w * 4), w, h, stride);
     ctx.Unmap(t, 0);
-    for p in t2.rgba.chunks_exact_mut(4) {
+    for p in t2.rgba.as_chunks_mut::<4>().0.iter_mut() {
         p.swap(0, 2);
         p[3] = 255;
     }

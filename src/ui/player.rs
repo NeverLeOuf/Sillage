@@ -202,7 +202,7 @@ impl Viewer {
             p.image(t.id(), Rect::from_center_size(area.center(), fit), uv, Color32::WHITE);
         }
         if let Some(e) = &self.status.error {
-            let text = format!("{}.", capitalize(e));
+            let text = capitalize(e);
             ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(area.center(), vec2(420.0, 80.0))), |ui| {
                 ui.vertical_centered(|ui| {
                     ui.label(text);
@@ -480,7 +480,7 @@ impl App {
                 let ok = free && matches!(plan, Some(Ok(_)));
                 let light = ui.add_enabled_ui(ok, |ui| strong(ui, with_icon(icon::DISCORD, "Version pour Discord"), theme::KEEP, theme::KEEP_HOVER, vec2(180.0, 30.0))).inner;
                 let light = match &plan {
-                    Some(Err(e)) => light.on_disabled_hover_text(format!("{}.", capitalize(e))),
+                    Some(Err(e)) => light.on_disabled_hover_text(capitalize(e)),
                     _ => light.on_hover_text("Un nouveau fichier de moins de 10 Mo, à glisser dans Discord. L'original reste."),
                 };
                 if light.clicked() {

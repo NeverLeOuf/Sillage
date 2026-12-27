@@ -194,7 +194,7 @@ fn speak(mut fill: Fill, stop: pw::channel::Receiver<()>) -> Result<(), pw::Erro
                 for part in out[..n * 4].chunks_mut(pcm.len() * 2) {
                     let pcm = &mut pcm[..part.len() / 2];
                     fill(pcm);
-                    part.chunks_exact_mut(2).zip(pcm).for_each(|(o, i)| o.copy_from_slice(&i.to_le_bytes()));
+                    part.as_chunks_mut::<2>().0.iter_mut().zip(pcm).for_each(|(o, i)| o.copy_from_slice(&i.to_le_bytes()));
                 }
                 bytes = n * 4;
             }

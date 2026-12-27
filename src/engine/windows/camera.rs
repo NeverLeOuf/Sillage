@@ -144,7 +144,7 @@ unsafe fn next(r: &IMFSourceReader) -> Res<Option<Thumbnail>> {
         let mut rgba = Vec::with_capacity(w * h * 4);
         for y in 0..h {
             let y = if stride < 0 { h - 1 - y } else { y };
-            rgba.extend(data[y * line..y * line + w * 4].chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]));
+            rgba.extend(data[y * line..y * line + w * 4].as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], 255]));
         }
         copy(&rgba, w, h, w * 4)
     });
