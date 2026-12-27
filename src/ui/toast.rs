@@ -101,7 +101,7 @@ mod system {
     use super::*;
     use std::time::{Duration, Instant};
     use windows::core::{w, HSTRING};
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI};
@@ -195,10 +195,13 @@ mod system {
                 let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
                 let round = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(16), px(16));
                 SetWindowRgn(h, Some(round), false);
-                let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: 235, ..Default::default() };
-                let size = SIZE { cx: width, cy: height };
-                let _ = UpdateLayeredWindow(h, Some(screen), None, Some(&size), Some(dc), Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 240, LWA_ALPHA);
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                let _ = UpdateWindow(h);
+                // Windows garde ce dessin tant que la fenêtre existe : il n'y a rien à redessiner.
+                let to = GetDC(Some(h));
+                let _ = BitBlt(to, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
+                ReleaseDC(Some(h), to);
             }
             for old in [old_font, old_bitmap, old_brush, old_pen] {
                 SelectObject(dc, old);

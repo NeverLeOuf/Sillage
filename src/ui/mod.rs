@@ -245,8 +245,10 @@ impl Shared {
             return;
         }
         // À côté d'un jeu, rien ne presse : la fenêtre ne se redessine plus à chaque niveau de son.
-        let pace = if front { Duration::ZERO } else if s.preview { SLOW_PREVIEW } else { Duration::from_secs(1) };
+        let pace = if front { Duration::from_millis(1) } else if s.preview { SLOW_PREVIEW } else { Duration::from_secs(1) };
         let wait = pace.saturating_sub(self.painted.lock().unwrap().map_or(pace, |t| t.elapsed()));
+        // Un délai nul ferait dessiner deux images par nouveauté : egui en ajoute une pour finir la mise en page.
+        let wait = wait.max(Duration::from_millis(1));
         if let Some(c) = &*self.window.lock().unwrap() {
             c.request_repaint_after(wait);
         }
