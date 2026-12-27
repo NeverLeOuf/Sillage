@@ -125,6 +125,7 @@ fn apply(s: &mut State, c: Command) {
         Command::SetScene(n) => s.settings.scene = n.min(s.settings.scenes.len().saturating_sub(1)),
         Command::ListCameras => s.cameras = vec![Device { id: "webcam".into(), name: "Webcam HD".into() }],
         Command::TestStream => s.stream_test = Some(StreamTest { running: false, kbps: s.settings.stream_kbps, dropped: 0, ok: true }),
+        Command::Share { path, .. } => s.last_share = Some(path),
         Command::Cut { .. } => s.last_export = Some(folder.join("Clip 2026-12-25 21-47-10 (coupé).mp4")),
         Command::DismissAlert => s.alert = None,
         Command::Check => s.check = Some(Check { running: false, lines: vec!["6 essais réussis sur 6".into()] }),

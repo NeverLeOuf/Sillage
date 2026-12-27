@@ -47,6 +47,9 @@ pub enum Command {
     /// Coupe une vidéo de Sillage sans perte, dans un nouveau fichier. Le début recule jusqu'à l'image clé
     /// précédente, 2 secondes au plus. Voir `State::exporting` et `State::last_export`.
     Cut { path: PathBuf, start: f32, end: f32 },
+    /// Version légère d'un passage, réencodée par la carte pour tenir dans `max_mb` millions d'octets.
+    /// Voir `State::share` et `State::last_share`.
+    Share { path: PathBuf, start: f32, end: f32, max_mb: u32 },
     SetAudio(Track, AudioTrack),
     /// Affiche une scène, même pendant un enregistrement ou un stream.
     SetScene(usize),
@@ -337,6 +340,9 @@ pub struct State {
     pub last_screenshot: Option<PathBuf>,
     pub exporting: bool,
     pub last_export: Option<PathBuf>,
+    /// Avancement de la version légère, de 0 à 1. `None` : rien en cours.
+    pub share: Option<f32>,
+    pub last_share: Option<PathBuf>,
     pub stream_test: Option<StreamTest>,
     /// Mis à jour chaque seconde. `None` quand rien ne tourne.
     pub stats: Option<Stats>,

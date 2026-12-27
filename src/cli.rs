@@ -158,6 +158,12 @@ fn engine_script(words: impl Iterator<Item = String>) {
                         set.scene = set.scenes.len() - 1;
                     }
                     Some(("limite", v)) => set.max_gb = v.parse().ok(),
+                    Some(("leger", v)) => {
+                        let n: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                        if let (Some(path), &[start, end, mb]) = (e.state().last_recording, &n[..]) {
+                            e.send(Command::Share { path, start, end, max_mb: mb as u32 });
+                        }
+                    }
                     Some(("couper", v)) => {
                         let n: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                         if let (Some(path), Some(&start), Some(&end)) = (e.state().last_recording, n.first(), n.get(1)) {

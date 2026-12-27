@@ -24,6 +24,11 @@ const IID_BUFFER: AMFGuid = AMFGuid {
     data41: 0xb6, data42: 0x91, data43: 0xba, data44: 0xa4, data45: 0x74, data46: 0x0f, data47: 0x9f, data48: 0xcb,
 };
 
+const IID_SURFACE: AMFGuid = AMFGuid {
+    data1: 0x3075dbe3, data2: 0x8718, data3: 0x4cfa,
+    data41: 0x86, data42: 0xfb, data43: 0x21, data44: 0x14, data45: 0xc0, data46: 0xa5, data47: 0xa4, data48: 0x51,
+};
+
 const HEADER_VERSION: u64 = (1 << 48) | (5 << 32) | (3 << 16);
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -304,6 +309,122 @@ impl Encoder {
                     Ok(Some(vec![]))
                 }
                 r => check("QueryOutput", r).map(|_| None),
+            }
+        }
+    }
+}
+
+/// Décodeur vidéo de la carte. Contrairement à celui de Windows, il lit le HEVC et l'AV1 sans rien installer.
+pub struct Decoder {
+    ctx: *mut AMFContext,
+    comp: *mut AMFComponent,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.comp.is_null() {
+                call!(self.comp, Terminate);
+                call!(self.comp, Release);
+            }
+            call!(self.ctx, Terminate);
+            call!(self.ctx, Release);
+        }
+    }
+}
+
+pub enum Decoded {
+    Image(Surface),
+    /// Rien pour l'instant.
+    Nothing,
+    End,
+}
+
+/// Image décodée. Le décodeur ne la réutilise pas tant qu'elle existe.
+pub struct Surface(*mut AMFSurface);
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe { call!(self.0, Release) };
+    }
+}
+
+impl Surface {
+    /// Pointeur ID3D11Texture2D, valable tant que cette image existe.
+    pub fn texture(&self) -> *mut c_void {
+        unsafe {
+            let plane = call!(self.0, GetPlaneAt, 0);
+            if plane.is_null() { null_mut() } else { call!(plane, GetNative) }
+        }
+    }
+
+    pub fn pts(&self) -> i64 {
+        unsafe { call!(self.0, GetPts) }
+    }
+}
+
+impl Decoder {
+    /// `device` : pointeur ID3D11Device.
+    pub unsafe fn new(device: *mut c_void, codec: Codec, width: u32, height: u32) -> Res<Decoder> {
+        let f = factory()?;
+        let mut ctx = null_mut();
+        check("CreateContext", call!(f, CreateContext, &mut ctx))?;
+        let mut d = Decoder { ctx, comp: null_mut() };
+        check("InitDX11", call!(ctx, InitDX11, device, AMF_DX_VERSION::AMF_DX11_1))?;
+        let id = wide(match codec {
+            Codec::H264 => "AMFVideoDecoderUVD_H264_AVC",
+            Codec::Hevc => "AMFVideoDecoderHW_H265_HEVC",
+            Codec::Av1 => "AMFVideoDecoderHW_AV1",
+        });
+        check("Création du décodeur", call!(f, CreateComponent, ctx, id.as_ptr(), &mut d.comp))?;
+        check(
+            "Démarrage du décodeur",
+            call!(d.comp, Init, AMF_SURFACE_FORMAT::AMF_SURFACE_NV12, width as i32, height as i32),
+        )?;
+        Ok(d)
+    }
+
+    /// Envoie une image encodée. `false` : le décodeur est plein, réessayer après avoir lu ses images.
+    pub fn submit(&self, data: &[u8], pts: i64) -> Res<bool> {
+        unsafe {
+            let mut b: *mut AMFBuffer = null_mut();
+            check("AllocBuffer", call!(self.ctx, AllocBuffer, AMF_MEMORY_TYPE::AMF_MEMORY_HOST, data.len() as _, &mut b))?;
+            let p = call!(b, GetNative) as *mut u8;
+            if p.is_null() {
+                call!(b, Release);
+                return Err("AllocBuffer : tampon vide".into());
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            call!(b, SetPts, pts);
+            let r = call!(self.comp, SubmitInput, b as *mut AMFData);
+            call!(b, Release);
+            match r {
+                AMF_RESULT::AMF_INPUT_FULL | AMF_RESULT::AMF_DECODER_NO_FREE_SURFACES => Ok(false),
+                AMF_RESULT::AMF_NEED_MORE_INPUT | AMF_RESULT::AMF_REPEAT => Ok(true),
+                r => check("SubmitInput", r).map(|_| true),
+            }
+        }
+    }
+
+    /// `false` : le décodeur est plein, réessayer.
+    pub fn drain(&self) -> bool {
+        unsafe { call!(self.comp, Drain) == AMF_RESULT::AMF_OK }
+    }
+
+    pub fn output(&self) -> Res<Decoded> {
+        unsafe {
+            let mut data: *mut AMFData = null_mut();
+            let r = call!(self.comp, QueryOutput, &mut data);
+            if !data.is_null() {
+                let mut s: *mut AMFSurface = null_mut();
+                call!(data, QueryInterface, &IID_SURFACE, &mut s as *mut _ as *mut *mut c_void);
+                call!(data, Release);
+                return if s.is_null() { Err("image décodée illisible".into()) } else { Ok(Decoded::Image(Surface(s))) };
+            }
+            match r {
+                AMF_RESULT::AMF_EOF => Ok(Decoded::End),
+                AMF_RESULT::AMF_OK | AMF_RESULT::AMF_REPEAT | AMF_RESULT::AMF_NEED_MORE_INPUT => Ok(Decoded::Nothing),
+                r => check("QueryOutput", r).map(|_| Decoded::Nothing),
             }
         }
     }

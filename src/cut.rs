@@ -1,4 +1,4 @@
-//! Coupe une vidéo de Sillage sans la réencoder : la qualité ne change pas, et c'est immédiat.
+//! Lit une vidéo de Sillage image par image, et la coupe sans la réencoder.
 
 use crate::bits::{Codec, Sample};
 use crate::mp4::Mp4Writer;
@@ -153,63 +153,157 @@ fn moov(f: &mut File) -> Option<Vec<u8>> {
     None
 }
 
-/// Garde de `start` à `end` secondes. Le début recule jusqu'à l'image clé précédente (2 s au plus).
-pub fn cut(from: &Path, to: &Path, start: f32, end: f32) -> Result<(), String> {
-    let bad = "cette vidéo ne vient pas de Sillage ou n'est pas complète";
-    let io = |e: std::io::Error| format!("coupe impossible : {e}");
-    let mut f = File::open(from).map_err(io)?;
-    let head = moov(&mut f).ok_or(bad)?;
-    let tracks: Vec<Track> = boxes(&head).iter().filter(|b| b.0 == b"trak").filter_map(|b| track(b.1)).collect();
-    let v = tracks.iter().find(|t| t.video.is_some()).ok_or(bad)?;
-    let step = v.samples.iter().map(|s| s.2).min().filter(|s| *s > 0).ok_or(bad)?;
-    let scale = v.scale as f64;
+/// Une image du fichier.
+pub struct Shot {
+    /// Début et durée, en secondes.
+    pub at: f64,
+    pub length: f64,
+    /// Le décodeur peut commencer ici.
+    pub key: bool,
+    offset: u64,
+    size: u32,
+    /// Durée, en nombre d'images.
+    frames: u32,
+}
 
-    // Date de chaque image, en unités de la piste.
-    let mut t = 0u64;
-    let mut dated = vec![];
-    for s in &v.samples {
-        dated.push((t, s));
-        t += s.2 as u64;
+/// Une vidéo de Sillage ouverte en lecture. Les autres MP4 ne sont pas pris en charge.
+pub struct Video {
+    pub codec: Codec,
+    pub size: (u32, u32),
+    pub fps: u32,
+    pub seconds: f64,
+    pub shots: Vec<Shot>,
+    headers: Vec<Vec<u8>>,
+    sounds: Vec<Track>,
+    file: File,
+}
+
+impl Video {
+    pub fn open(path: &Path) -> Result<Video, String> {
+        let bad = "cette vidéo ne vient pas de Sillage ou n'est pas complète";
+        let mut file = File::open(path).map_err(|e| format!("vidéo illisible : {e}"))?;
+        let head = moov(&mut file).ok_or(bad)?;
+        let tracks = boxes(&head).into_iter().filter(|b| b.0 == b"trak").filter_map(|b| track(b.1));
+        let (mut video, sounds): (Vec<Track>, Vec<Track>) = tracks.partition(|t| t.video.is_some());
+        let v = video.drain(..).next().ok_or(bad)?;
+        let codec = v.video.ok_or(bad)?;
+        let step = v.samples.iter().map(|s| s.2).min().filter(|s| *s > 0).ok_or(bad)?;
+        let scale = v.scale.max(1) as f64;
+        let mut t = 0u64;
+        let shots = v.samples.iter().map(|&(offset, size, len, key)| {
+            let at = t as f64 / scale;
+            t += len as u64;
+            Shot { at, length: len as f64 / scale, key, offset, size, frames: (len + step / 2) / step }
+        });
+        let shots = shots.collect();
+        Ok(Video { codec, size: v.size, fps: ((v.scale + step / 2) / step).max(1), seconds: t as f64 / scale, shots, headers: v.config, sounds, file })
     }
-    let first = dated.iter().rposition(|(t, s)| s.3 && *t as f64 / scale <= start.max(0.0) as f64 + 0.001).unwrap_or(0);
-    let last = dated.iter().position(|(t, _)| *t as f64 / scale >= end as f64).unwrap_or(dated.len());
+
+    /// Image clé à partir de laquelle décoder pour montrer l'instant `at`.
+    pub fn key_before(&self, at: f64) -> usize {
+        self.shots.iter().rposition(|s| s.key && s.at <= at + 0.001).unwrap_or(0)
+    }
+
+    /// Première image qui commence à `at` ou après.
+    fn end(&self, at: f64) -> usize {
+        self.shots.iter().position(|s| s.at >= at).unwrap_or(self.shots.len())
+    }
+
+    /// L'image telle qu'un décodeur l'attend : Annex B (H.264, HEVC) ou unité temporelle d'OBU (AV1).
+    /// Les images clés portent leurs en-têtes.
+    pub fn unit(&mut self, i: usize) -> std::io::Result<Vec<u8>> {
+        let d = read(&mut self.file, self.shots[i].offset, self.shots[i].size)?;
+        Ok(to_stream(self.codec, &d, if self.shots[i].key { &self.headers } else { &[] }))
+    }
+
+    fn sound_date(&self, track: usize, i: usize) -> f64 {
+        let a = &self.sounds[track];
+        a.delay_ms as f64 / 1000.0 + i as f64 * 1024.0 / a.scale.max(1) as f64
+    }
+
+    /// Blocs AAC d'une piste entre deux instants. La première piste mélange toutes les autres.
+    pub fn sound(&self, track: usize, from: f64, to: f64) -> std::ops::Range<usize> {
+        let n = self.sounds.get(track).map_or(0, |a| a.samples.len());
+        let at = |t: f64| (0..n).find(|i| self.sound_date(track, *i) >= t - 0.0005).unwrap_or(n);
+        at(from)..at(to)
+    }
+
+    pub fn sound_bytes(&self, track: usize, blocks: std::ops::Range<usize>) -> u64 {
+        self.sounds.get(track).map_or(0, |a| a.samples[blocks].iter().map(|b| b.1 as u64).sum())
+    }
+
+    /// Ajoute les pistes son choisies au fichier. À appeler avant la première image.
+    pub fn declare_sound<W: std::io::Write + Seek>(&self, w: &mut Mp4Writer<W>, tracks: usize) {
+        self.sounds.iter().take(tracks).for_each(|a| w.add_audio(a.name, a.config[0].clone()));
+    }
+
+    /// Copie un bloc. `zero` : instant de la première image du nouveau fichier.
+    pub fn copy_sound<W: std::io::Write + Seek>(&mut self, w: &mut Mp4Writer<W>, track: usize, i: usize, zero: f64) -> std::io::Result<()> {
+        let b = self.sounds[track].samples[i];
+        let delay = ((self.sound_date(track, i) - zero).max(0.0) * 1000.0).round() as u32;
+        w.push_audio(track, read(&mut self.file, b.0, b.1)?, delay);
+        Ok(())
+    }
+}
+
+fn read(f: &mut File, at: u64, n: u32) -> std::io::Result<Vec<u8>> {
+    let mut d = vec![0; n as usize];
+    f.seek(SeekFrom::Start(at))?;
+    f.read_exact(&mut d)?;
+    Ok(d)
+}
+
+/// L'inverse de `bits::to_sample`.
+fn to_stream(codec: Codec, d: &[u8], headers: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(d.len() + 256);
+    if codec == Codec::Av1 {
+        // Délimiteur temporel. L'en-tête de séquence est déjà dans les images clés.
+        out.extend([0x12, 0]);
+        out.extend_from_slice(d);
+        return out;
+    }
+    let mut put = |nal: &[u8]| {
+        out.extend([0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    };
+    headers.iter().for_each(|h| put(h));
+    let mut rest = d;
+    while let Some(nal) = rest.get(4..4 + u32_at(rest, 0) as usize).filter(|n| !n.is_empty()) {
+        put(nal);
+        rest = &rest[4 + nal.len()..];
+    }
+    out
+}
+
+/// Garde de `start` à `end` secondes, sans réencoder. Le début recule jusqu'à l'image clé précédente (2 s au plus).
+pub fn cut(from: &Path, to: &Path, start: f32, end: f32) -> Result<(), String> {
+    let mut v = Video::open(from)?;
+    let (first, last) = (v.key_before(start.max(0.0) as f64), v.end(end as f64));
     if last <= first {
         return Err("la fin de la coupe doit suivre le début".into());
     }
-    let zero = dated[first].0 as f64 / scale;
-    let stop = dated.get(last).map_or(t, |d| d.0) as f64 / scale;
-
-    let run = |f: &mut File| -> std::io::Result<()> {
-        let mut read = |at: u64, n: u32| -> std::io::Result<Vec<u8>> {
-            let mut d = vec![0; n as usize];
-            f.seek(SeekFrom::Start(at))?;
-            f.read_exact(&mut d)?;
-            Ok(d)
-        };
+    let zero = v.shots[first].at;
+    let mut run = || -> std::io::Result<()> {
         let out = BufWriter::with_capacity(1 << 20, File::create(to)?);
-        let mut w = Mp4Writer::new(out, v.video.unwrap_or(Codec::H264), v.size.0, v.size.1, ((v.scale + step / 2) / step).max(1));
-        w.set_headers(v.config.clone());
-        let sounds: Vec<&Track> = tracks.iter().filter(|t| t.video.is_none()).collect();
-        sounds.iter().for_each(|a| w.add_audio(a.name, a.config[0].clone()));
-        // Prochain bloc de chaque piste son : le premier qui commence dans la coupe.
-        let date = |a: &Track, i: usize| a.delay_ms as f64 / 1000.0 + i as f64 * 1024.0 / a.scale.max(1) as f64;
-        let mut next: Vec<usize> = sounds.iter().map(|a| (0..a.samples.len()).find(|i| date(a, *i) >= zero - 0.0005).unwrap_or(a.samples.len())).collect();
-        for (t, s) in &dated[first..last] {
-            let frames = (s.2 + step / 2) / step;
-            w.push(Sample { data: read(s.0, s.1)?, key: s.3, headers: vec![], frames })?;
-            let until = ((t + s.2 as u64) as f64 / scale).min(stop);
-            for (n, a) in sounds.iter().enumerate() {
-                while next[n] < a.samples.len() && date(a, next[n]) < until {
-                    let b = a.samples[next[n]];
-                    w.push_audio(n, read(b.0, b.1)?, ((date(a, next[n]) - zero).max(0.0) * 1000.0).round() as u32);
-                    next[n] += 1;
+        let mut w = Mp4Writer::new(out, v.codec, v.size.0, v.size.1, v.fps);
+        w.set_headers(v.headers.clone());
+        let tracks = v.sounds.len();
+        v.declare_sound(&mut w, tracks);
+        let mut blocks: Vec<_> = (0..tracks).map(|n| v.sound(n, zero, f64::MAX)).collect();
+        for i in first..last {
+            let Shot { at, length, key, offset, size, frames } = v.shots[i];
+            w.push(Sample { data: read(&mut v.file, offset, size)?, key, headers: vec![], frames })?;
+            for (n, b) in blocks.iter_mut().enumerate() {
+                while !b.is_empty() && v.sound_date(n, b.start) < at + length {
+                    v.copy_sound(&mut w, n, b.start, zero)?;
+                    b.start += 1;
                 }
             }
         }
         w.finish()?.1.into_inner().map_err(|e| e.into_error())?.sync_all()
     };
-    run(&mut f).map_err(|e| {
+    run().map_err(|e| {
         let _ = std::fs::remove_file(to);
-        io(e)
+        format!("coupe impossible : {e}")
     })
 }

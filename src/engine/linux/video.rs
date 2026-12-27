@@ -5,8 +5,9 @@
 
 use crate::hold::Hold;
 use super::portal::Portal;
-use crate::bits::{to_sample, Codec};
+use crate::bits::{to_sample, Codec, Sample};
 use crate::engine::output::Picture;
+use crate::engine::share_video::Job;
 use super::share;
 use crate::engine::api::{Preview, PreviewFrame, PreviewImage, Thumbnail};
 use crate::engine::scene::{Content, Stage, MAX_LAYERS};
@@ -92,6 +93,8 @@ impl Gpu {
                 "compositor" => "compositor",
                 "h264enc" => "x264enc",
                 "av1enc" => "svtav1enc",
+                "h264dec" => "avdec_h264",
+                "av1dec" => "av1dec",
                 _ => return None,
             };
             return gst::ElementFactory::find(e);
@@ -621,6 +624,100 @@ pub fn describe(m: &gst::Message) -> String {
             format!("{text} ({detail})")
         }
         _ => "la fenêtre ou l'écran partagé a été fermé".into(),
+    }
+}
+
+/// Décode une vidéo et la réencode, sans que les images quittent la carte. `next` donne les images encodées et leur
+/// date, `out` reçoit le résultat, à cadence constante. Tout se passe sur le fil appelant.
+pub fn transcode(job: &Job, mut next: impl FnMut() -> Option<(i64, Vec<u8>)>, mut out: impl FnMut(Sample)) -> Res<()> {
+    init()?;
+    let gpu = Gpu::find()?;
+    let named = |kind: &str, c: Codec| gpu.factory(kind).and_then(|f| f.create().build().ok()).ok_or_else(|| format!("votre carte ne relit pas le {}", c.name()));
+    let (kind, parse, format) = match job.codec {
+        Codec::H264 => ("h264dec", "h264parse", "video/x-h264,stream-format=byte-stream,alignment=au"),
+        Codec::Hevc => ("h265dec", "h265parse", "video/x-h265,stream-format=byte-stream,alignment=au"),
+        Codec::Av1 => ("av1dec", "av1parse", "video/x-av1,stream-format=obu-stream,alignment=tu"),
+    };
+    let input: gst::Caps = format!("{format},framerate={}/1", job.fps).parse().map_err(|_| "export impossible")?;
+    let src = gst_app::AppSrc::builder().caps(&input).format(gst::Format::Time).block(true).max_bytes(4 << 20).build();
+    let decoder = named(kind, job.codec)?;
+    // Les images d'avant le passage ne servent qu'au décodeur. L'AV1 peut avoir deux lignes de trop, voir mp4.rs.
+    let (from, size) = (job.from as u64, job.size);
+    let pad = decoder.static_pad("src").ok_or("export impossible")?;
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let Some(b) = info.buffer_mut() else { return gst::PadProbeReturn::Ok };
+        if b.pts().is_none_or(|t| t.nseconds() + 1_000_000 < from) {
+            return gst::PadProbeReturn::Drop;
+        }
+        if b.meta::<gst_video::VideoMeta>().is_some_and(|m| m.height() > size.1) {
+            let crop = gst_video::VideoCropMeta::add(b.make_mut(), (0, 0, size.0, size.1));
+            drop(crop);
+        }
+        gst::PadProbeReturn::Ok
+    });
+    let surface = if fake() { "video/x-raw,format=I420" } else { "video/x-raw(memory:VAMemory),format=NV12" };
+    let rate = make("videorate")?;
+    rate.set_property("skip-to-first", true);
+    let (w, h) = output_size(job.size.0, job.size.1, job.spec.max_height);
+    let enc = named("h264enc", Codec::H264)?;
+    configure(&enc, &job.spec);
+    let done = make("h264parse")?;
+    done.set_property("config-interval", -1i32);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink = gst_app::AppSink::builder()
+        .caps(&"video/x-h264,stream-format=byte-stream,alignment=au".parse::<gst::Caps>().map_err(|e| e.to_string())?)
+        .sync(false)
+        .callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let data = sample.buffer().ok_or(gst::FlowError::Error)?.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    tx.send(to_sample(Codec::H264, &data)).map_err(|_| gst::FlowError::Eos)?;
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        )
+        .build();
+    // La conversion logicielle des essais a besoin d'un format commun avant la cadence.
+    let first = if fake() { vec![make("videoconvertscale")?] } else { vec![] };
+    let post = gpu.factory("postproc").and_then(|f| f.create().build().ok()).ok_or("export impossible")?;
+    let mut all: Vec<gst::Element> = vec![src.clone().upcast(), make(parse)?, decoder];
+    all.extend(first);
+    all.extend([rate, caps(&format!("{},framerate={}/1", surface.split(',').next().unwrap_or(surface), job.spec.fps))?, post]);
+    all.extend([caps(&format!("{surface},width={w},height={h}"))?, enc, done, sink.upcast()]);
+    let p = gst::Pipeline::new();
+    p.add_many(&all).and_then(|_| gst::Element::link_many(&all)).map_err(|_| "export impossible")?;
+    let bus = p.bus().ok_or("pipeline sans bus")?;
+    struct Stop(gst::Pipeline);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.set_state(gst::State::Null);
+        }
+    }
+    let p = Stop(p);
+    p.0.set_state(gst::State::Playing).map_err(|_| "votre carte refuse cet export".to_string())?;
+    while let Some((at, d)) = next() {
+        let mut b = gst::Buffer::from_mut_slice(d);
+        if let Some(b) = b.get_mut() {
+            b.set_pts(gst::ClockTime::from_nseconds(at as u64));
+        }
+        if src.push_buffer(b).is_err() {
+            break;
+        }
+        rx.try_iter().for_each(&mut out);
+    }
+    let _ = src.end_of_stream();
+    loop {
+        let m = bus.timed_pop_filtered(gst::ClockTime::from_mseconds(50), &[gst::MessageType::Error, gst::MessageType::Eos]);
+        rx.try_iter().for_each(&mut out);
+        match m.as_ref().map(|m| m.view()) {
+            None => {}
+            Some(gst::MessageView::Eos(_)) => return Ok(()),
+            Some(_) => {
+                crate::log_line(&format!("export arrêté : {}", m.as_ref().map(describe).unwrap_or_default()));
+                return Err("la carte n'a pas pu relire ou réencoder la vidéo".into());
+            }
+        }
     }
 }
 

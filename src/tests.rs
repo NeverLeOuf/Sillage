@@ -451,3 +451,13 @@ fn preview_formats() {
     let all = ["NV12:0x0100000000000002", "XR24", "AR24:0x0200000000801b04", "XR24:0x020000000086b704", "R8  :0x0"];
     assert_eq!(readable(all.iter().map(|s| s.to_string())), ["XR24", "AR24:0x0200000000801b04"]);
 }
+
+/// Plus le passage est long, plus l'image est petite ; un passage sans fin est refusé.
+#[test]
+fn light_version_fits() {
+    use crate::engine::share_video::plan;
+    let sizes: Vec<_> = [10.0, 30.0, 45.0, 90.0, 180.0].map(|s| plan(s, 9e6, 1440, 144).unwrap()).iter().map(|p| (p.height, p.fps)).collect();
+    assert_eq!(sizes, [(1080, 60), (720, 60), (540, 60), (480, 30), (360, 30)]);
+    assert_eq!(plan(5.0, 9e6, 720, 30).map(|p| (p.height, p.fps, p.kbps)), Ok((720, 30, 12_000)));
+    assert!(plan(3600.0, 9e6, 1080, 60).is_err());
+}

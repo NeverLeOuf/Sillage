@@ -14,11 +14,12 @@ use super::check;
 use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
 use super::platform::{self, camera, desktop, remote, sound};
 use super::scene::{plain, Stage};
+use super::share_video;
 use super::video::{output_size, preview_size, PREVIEW_FPS, write_png, EncoderSpec, Rate, Shape};
 use super::Engine;
 use crate::bits::Codec;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -57,6 +58,7 @@ pub enum Msg {
     /// Une nouvelle image d'aperçu est prête : il suffit de prévenir l'interface.
     Preview,
     PreviewLost(u64, String),
+    Shared(Res<PathBuf>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -704,6 +706,10 @@ impl Core {
                 self.alert(Level::Warning, format!("{e}. La vidéo continue sans le son."));
                 Ok(())
             }
+            Msg::Shared(r) => {
+                self.edit(|s| s.share = None);
+                r.map(|p| self.edit(|s| s.last_share = Some(p)))
+            }
             Msg::Exported(r) => {
                 self.edit(|s| s.exporting = false);
                 r.map(|p| self.edit(|s| s.last_export = Some(p)))
@@ -971,13 +977,24 @@ impl Core {
             Command::SaveClip(n) => self.save_clip(n),
             Command::Check => self.check(),
             Command::Cut { path, start, end } => {
-                let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let free = |n: u32| path.with_file_name(if n < 2 { format!("{stem} (coupé).mp4") } else { format!("{stem} (coupé {n}).mp4") });
-                let to = (1..).map(free).find(|p| !p.exists()).ok_or("coupe impossible")?;
+                let to = beside(&path, "coupé");
                 self.edit(|s| s.exporting = true);
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
                     let _ = tx.send(Msg::Exported(crate::cut::cut(&path, &to, start, end).map(|_| to)));
+                });
+                Ok(())
+            }
+            Command::Share { path, start, end, max_mb } => {
+                if self.edit(|s| s.share.is_some()) {
+                    return Err("un export est déjà en cours".into());
+                }
+                let to = beside(&path, &format!("{max_mb} Mo"));
+                self.edit(|s| s.share = Some(0.0));
+                let (tx, state) = (self.tx.clone(), self.state.clone());
+                std::thread::spawn(move || {
+                    let r = guard(|| share_video::run(&path, &to, start, end, max_mb, |p| state.hold().share = Some(p)));
+                    let _ = tx.send(Msg::Shared(r.map(|_| to)));
                 });
                 Ok(())
             }
@@ -1676,4 +1693,15 @@ impl Core {
 fn videos_once() -> &'static PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(desktop::videos)
+}
+
+/// Nom libre à côté de la vidéo : « Clip (coupé).mp4 », puis « Clip (coupé 2).mp4 ».
+fn beside(path: &Path, what: &str) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = |n: u32| path.with_file_name(if n < 2 { format!("{stem} ({what}).mp4") } else { format!("{stem} ({what} {n}).mp4") });
+    let mut n = 1;
+    while name(n).exists() {
+        n += 1;
+    }
+    name(n)
 }

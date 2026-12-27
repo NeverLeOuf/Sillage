@@ -10,6 +10,7 @@ pub mod live;
 pub mod modes;
 pub mod output;
 pub mod scene;
+pub mod share_video;
 pub mod video;
 
 /// Ce qui dépend du système, avec les mêmes fonctions des deux côtés.

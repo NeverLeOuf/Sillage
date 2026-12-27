@@ -4,12 +4,13 @@
 //! Une seule capture sert à tout. Chaque sortie ajoute ou retire son encodeur sans toucher aux autres.
 
 use crate::hold::Hold;
-use super::amf::Encoder;
+use super::amf::{Decoded, Decoder, Encoder};
 use super::compose::Canvas;
 use super::sound::now;
 use super::target::Target;
 use super::{Ctx, Res};
-use crate::bits::{to_sample, Codec};
+use crate::bits::{to_sample, Codec, Sample};
+use crate::engine::share_video::Job;
 use super::share::Shared;
 use crate::engine::api::{Preview, PreviewFrame, PreviewImage, Thumbnail};
 use crate::engine::output::Picture;
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{factory, BOOL, Interface, PCWSTR};
+use windows::core::{factory, BOOL, GUID, Interface, PCWSTR};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::*;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -82,7 +83,7 @@ struct Converter {
     proc_: ID3D11VideoProcessor,
     list: ID3D11VideoProcessorEnumerator,
     outs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
-    ins: HashMap<usize, ID3D11VideoProcessorInputView>,
+    ins: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
     size: (u32, u32),
 }
 
@@ -160,13 +161,19 @@ impl Converter {
     }
 
     unsafe fn run(&mut self, src: &ID3D11Texture2D, slot: usize) -> Res<()> {
-        let key = src.as_raw() as usize;
+        self.run_slice(src, 0, slot)
+    }
+
+    /// `slice` : place de l'image si la texture en contient plusieurs, comme celles d'un décodeur.
+    unsafe fn run_slice(&mut self, src: &ID3D11Texture2D, slice: u32, slot: usize) -> Res<()> {
+        let key = (src.as_raw() as usize, slice);
         if !self.ins.contains_key(&key) {
             if self.ins.len() >= RING + 2 {
                 self.ins.clear();
             }
             let vd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: slice } },
                 ..Default::default()
             };
             let mut v = None;
@@ -818,5 +825,106 @@ pub fn card() -> Res<(String, Vec<Codec>)> {
         let spec = |codec| EncoderSpec { codec, rate: Rate::Quality(21), fps: 60, max_height: None, key_seconds: 2 };
         let good = |c: &Codec| Encoder::new(dev.as_raw(), &spec(*c), 1920, 1080).inspect_err(|e| log!("{} : {e}", c.name())).is_ok();
         Ok((name, Codec::ALL.into_iter().filter(good).collect()))
+    }
+}
+
+/// Place d'une image dans la texture du décodeur, notée par AMF sur la texture.
+const ARRAY_INDEX: GUID = GUID::from_u128(0x28115527_e7c3_4b66_99d3_4f2ae6b47faf);
+
+/// Décode une vidéo et la réencode, sans que les images quittent la carte. `next` donne les images encodées et leur
+/// date, `out` reçoit le résultat, à cadence constante. Tout se passe sur le fil appelant.
+pub fn transcode(job: &Job, mut next: impl FnMut() -> Option<(i64, Vec<u8>)>, mut out: impl FnMut(Sample)) -> Res<()> {
+    super::com();
+    unsafe {
+        let adapter = adapter_for(Target::primary().monitor())?;
+        let (mut dev, mut ctx) = (None, None);
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_VIDEO_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))
+            .ctx("Direct3D 11")?;
+        let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.ok_or("Direct3D")?, ctx.ok_or("Direct3D")?);
+        // AMF travaille aussi depuis ses propres fils.
+        let _ = ctx.cast::<ID3D11Multithread>().ctx("Direct3D multifil")?.SetMultithreadProtected(true);
+        let size = output_size(job.size.0, job.size.1, job.spec.max_height);
+        let decoder = Decoder::new(dev.as_raw(), job.codec, job.size.0, job.size.1)?;
+        let encoder = Encoder::new(dev.as_raw(), &job.spec, size.0, size.1)?;
+        let source = SizeInt32 { Width: job.size.0 as i32, Height: job.size.1 as i32 };
+        let mut conv = Converter::new(&dev, &ctx, source, size, job.spec.fps, RING, Turn::Shrink)?;
+
+        let step = 1_000_000_000 / job.spec.fps as i64;
+        let (mut sent, mut got) = (0i64, 0i64);
+        // Une image que l'encodeur n'a pas rendue peut encore être lue par lui : elle n'est jamais réécrite.
+        let room = RING as i64 - 2;
+        let mut waiting = next();
+        let mut draining = false;
+        let mut quiet = Instant::now();
+        let mut collect = |got: &mut i64| -> Res<bool> {
+            match encoder.output()? {
+                Some(d) if d.is_empty() => Ok(false),
+                Some(d) => {
+                    *got += 1;
+                    out(to_sample(Codec::H264, &d));
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        };
+        loop {
+            let mut moved = false;
+            if let Some((at, d)) = &waiting {
+                if decoder.submit(d, at / 100)? {
+                    waiting = next();
+                    moved = true;
+                }
+            } else if !draining {
+                draining = decoder.drain();
+            }
+            match decoder.output()? {
+                Decoded::End => break,
+                Decoded::Nothing => {}
+                Decoded::Image(image) => {
+                    moved = true;
+                    let at = image.pts() * 100;
+                    let raw = image.texture();
+                    let texture = ID3D11Texture2D::from_raw_borrowed(&raw).ok_or("image décodée vide")?;
+                    let (mut slice, mut n) = (0u32, 4u32);
+                    if texture.GetPrivateData(&ARRAY_INDEX, &mut n, Some(&mut slice as *mut _ as *mut _)).is_err() {
+                        slice = 0;
+                    }
+                    // Cadence constante : une image de trop est sautée, une image qui manque est répétée.
+                    while at + 1_000_000 >= job.from && job.from + sent * step <= at + 1_000_000 {
+                        while sent - got >= room {
+                            if !collect(&mut got)? && quiet.elapsed() > Duration::from_secs(5) {
+                                return Err("l'encodeur ne répond plus".into());
+                            }
+                        }
+                        let slot = sent as usize % RING;
+                        conv.run_slice(texture, slice, slot)?;
+                        while !encoder.submit(conv.outs[slot].0.as_raw(), sent * step / 100, sent == 0)? {
+                            if !collect(&mut got)? && quiet.elapsed() > Duration::from_secs(5) {
+                                return Err("l'encodeur ne répond plus".into());
+                            }
+                        }
+                        sent += 1;
+                        quiet = Instant::now();
+                    }
+                }
+            }
+            if moved {
+                quiet = Instant::now();
+            } else if quiet.elapsed() > Duration::from_secs(5) {
+                return Err("le décodeur ne répond plus".into());
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        encoder.drain();
+        while got < sent && quiet.elapsed() < Duration::from_secs(5) {
+            if collect(&mut got)? {
+                quiet = Instant::now();
+            }
+        }
+        if got < sent {
+            return Err("l'encodeur n'a pas rendu toutes les images".into());
+        }
+        Ok(())
     }
 }
