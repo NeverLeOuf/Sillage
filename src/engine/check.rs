@@ -35,7 +35,7 @@ pub fn run(source: &mut SavedSource, mut line: impl FnMut(String)) -> Result<(),
                 // dates, octets, images clés
                 let seen: Arc<Mutex<(Vec<i64>, usize, usize)>> = Arc::default();
                 let s = seen.clone();
-                let b = c.add(EncoderSpec { codec, rate, fps }, move |p| {
+                let b = c.add(EncoderSpec { codec, rate, fps, max_height: None }, move |p| {
                     let mut s = s.lock().unwrap();
                     s.0.push(p.pts);
                     s.1 += p.sample.data.len();

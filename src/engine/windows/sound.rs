@@ -101,6 +101,7 @@ unsafe fn apps() -> windows::core::Result<Vec<String>> {
 
 fn run(what: Listen, sink: Sink, stop: &AtomicBool, failed: impl Fn(String)) {
     super::com();
+    super::urgent();
     let mut ears: [Option<Ear>; 3] = Default::default();
     // `None` : pas encore regardé. `Some(0)` : aucune application vocale.
     let mut voice: Option<u32> = None;

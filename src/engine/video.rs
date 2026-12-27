@@ -16,7 +16,10 @@ pub enum Rate {
 pub struct EncoderSpec {
     pub codec: Codec,
     pub rate: Rate,
+    /// Au plus celles de la capture : le surplus est retiré avant l'encodeur.
     pub fps: u32,
+    /// Hauteur voulue si elle est plus petite que celle de la capture.
+    pub max_height: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -35,6 +38,7 @@ pub fn output_size(w: u32, h: u32, max: Option<u32>) -> (u32, u32) {
     }
 }
 
+/// Cadence maximale de l'aperçu.
 pub const PREVIEW_FPS: u32 = 30;
 
 /// Ce que la capture doit produire.

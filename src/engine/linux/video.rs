@@ -8,7 +8,7 @@ use crate::bits::{to_sample, Codec};
 use crate::engine::output::Picture;
 use crate::engine::api::Thumbnail;
 use crate::engine::scene::{Content, Stage, MAX_LAYERS};
-use crate::engine::video::{output_size, copy, shrink, EncoderSpec, Info, Rate, Shape, PREVIEW_FPS};
+use crate::engine::video::{output_size, copy, shrink, EncoderSpec, Info, Rate, Shape};
 use gst::prelude::*;
 use gst_video::prelude::*;
 use gstreamer as gst;
@@ -242,8 +242,11 @@ fn encoder_kind(c: Codec) -> &'static str {
 
 pub struct Capture {
     pipeline: gst::Pipeline,
+    fps: u32,
     tee: gst::Element,
     gpu: Gpu,
+    /// Format des images converties.
+    surface: &'static str,
     pub info: Info,
     base: i64,
     _portal: Portal,
@@ -252,6 +255,8 @@ pub struct Capture {
 pub struct Branch {
     elements: Vec<gst::Element>,
     pad: gst::Pad,
+    /// L'encodeur, ou ce qui règle la cadence de l'aperçu.
+    main: gst::Element,
 }
 
 fn make(name: &str) -> Res<gst::Element> {
@@ -366,7 +371,7 @@ impl Capture {
                 return failed(describe(&m));
             }
         });
-        Ok(Capture { pipeline, tee, gpu: gpu.clone(), info, base, _portal: portal })
+        Ok(Capture { pipeline, fps, tee, gpu: gpu.clone(), surface, info, base, _portal: portal })
     }
 
     /// Ajoute un encodeur pendant que la capture tourne.
@@ -408,17 +413,30 @@ impl Capture {
                     .build(),
             )
             .build();
-        self.attach(vec![queue, enc, parse, sink.upcast()]).ok_or_else(missing)
+        let mut chain = vec![queue];
+        if spec.fps < self.fps {
+            // Avant la réduction : elle ne traite que les images gardées.
+            let rate = make("videorate")?;
+            rate.set_property("drop-only", true);
+            chain.extend([rate, caps(&format!("{},framerate={}/1", self.surface, spec.fps))?]);
+        }
+        let (w, h) = output_size(self.info.width, self.info.height, spec.max_height);
+        if (w, h) != (self.info.width, self.info.height) {
+            let post = self.gpu.factory("postproc").and_then(|f| f.create().build().ok()).ok_or_else(missing)?;
+            chain.extend([post, caps(&format!("{},width={w},height={h}", self.surface))?]);
+        }
+        chain.extend([enc.clone(), parse, sink.upcast()]);
+        self.attach(chain, enc).ok_or_else(missing)
     }
 
     /// Petites images pour la fenêtre. La carte les réduit avant de les donner au processeur.
-    pub fn add_preview(&self, (w, h): (u32, u32), frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
+    pub fn add_preview(&self, (w, h): (u32, u32), fps: u32, frame: impl Fn(Thumbnail) + Send + Sync + 'static) -> Res<Branch> {
         let queue = make("queue")?;
         queue.set_property("max-size-buffers", 1u32);
         queue.set_property_from_str("leaky", "downstream");
         let rate = make("videorate")?;
         rate.set_property("drop-only", true);
-        rate.set_property("max-rate", PREVIEW_FPS as i32);
+        rate.set_property("max-rate", fps as i32);
         let post = self.gpu.factory("postproc").and_then(|f| f.create().build().ok()).ok_or("aperçu indisponible")?;
         let small = caps(&format!("video/x-raw,width={w},height={h}"))?;
         let rgba: gst::Caps = "video/x-raw,format=RGBA".parse().map_err(|_| "aperçu indisponible")?;
@@ -439,11 +457,17 @@ impl Capture {
                     .build(),
             )
             .build();
-        self.attach(vec![queue, rate, post, small, make("videoconvertscale")?, sink.upcast()]).ok_or_else(|| "aperçu indisponible".into())
+        let main = rate.clone();
+        self.attach(vec![queue, rate, post, small, make("videoconvertscale")?, sink.upcast()], main).ok_or_else(|| "aperçu indisponible".into())
+    }
+
+    /// Change la cadence d'un aperçu qui tourne.
+    pub fn set_preview_fps(&self, b: &Branch, fps: u32) {
+        b.main.set_property("max-rate", fps as i32);
     }
 
     /// Branche une suite d'éléments sur la capture qui tourne.
-    fn attach(&self, elements: Vec<gst::Element>) -> Option<Branch> {
+    fn attach(&self, elements: Vec<gst::Element>, main: gst::Element) -> Option<Branch> {
         let link = || -> Option<gst::Pad> {
             gst::Element::link_many(&elements).ok()?;
             for e in elements.iter().rev() {
@@ -455,7 +479,7 @@ impl Capture {
         };
         self.pipeline.add_many(&elements).ok()?;
         match link() {
-            Some(pad) => Some(Branch { elements, pad }),
+            Some(pad) => Some(Branch { elements, pad, main }),
             None => {
                 self.discard(&elements);
                 None
@@ -466,10 +490,10 @@ impl Capture {
     /// Demande une image clé tout de suite, pour qu'un enregistrement démarre sans attendre.
     pub fn force_key(&self, b: &Branch) {
         // L'encodeur AV1 des essais ne sait pas le faire.
-        if fake() && b.elements[2].factory().is_some_and(|f| f.name() == "av1parse") {
+        if fake() && b.main.factory().is_some_and(|f| f.name() == "svtav1enc") {
             return;
         }
-        if let Some(p) = b.elements[1].static_pad("src") {
+        if let Some(p) = b.main.static_pad("src") {
             p.send_event(gst_video::UpstreamForceKeyUnitEvent::builder().all_headers(true).build());
         }
     }
