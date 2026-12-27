@@ -18,6 +18,46 @@ pub fn give_back_memory() {
     }
 }
 
+/// Fenêtre de Sillage, telle que Windows la nomme.
+pub type Handle = isize;
+
+pub fn handle(cc: &eframe::CreationContext) -> Option<Handle> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(RawWindowHandle::Win32(h)) = cc.window_handle().map(|h| h.as_raw()) {
+            return Some(h.hwnd.get());
+        }
+    }
+    let _ = cc;
+    None
+}
+
+/// La fenêtre au premier plan cache entièrement la nôtre. Un jeu en plein écran, presque toujours.
+#[cfg(windows)]
+pub fn covered(ours: &Handle) -> bool {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic};
+    let ours = HWND(*ours as *mut _);
+    let (mut a, mut b) = (RECT::default(), RECT::default());
+    unsafe {
+        if IsIconic(ours).as_bool() {
+            return true;
+        }
+        let front = GetForegroundWindow();
+        if front.is_invalid() || front == ours || GetWindowRect(ours, &mut a).is_err() || GetWindowRect(front, &mut b).is_err() {
+            return false;
+        }
+    }
+    b.left <= a.left && b.top <= a.top && b.right >= a.right && b.bottom >= a.bottom
+}
+
+/// Sous Linux, le bureau cesse lui-même de demander des images à une fenêtre cachée.
+#[cfg(not(windows))]
+pub fn covered(_: &Handle) -> bool {
+    false
+}
+
 /// Ouvre un fichier, un dossier ou un lien avec le programme habituel.
 pub fn open(what: impl AsRef<std::ffi::OsStr>) {
     let program = if cfg!(windows) { "explorer" } else { "xdg-open" };

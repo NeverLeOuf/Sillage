@@ -67,9 +67,8 @@ impl Prefs {
 
 /// Une seconde, c'est trop pour suivre un jeu sur un second écran ; trente images, c'est trop pour la carte.
 const SLOW_PREVIEW: Duration = Duration::from_millis(200);
-/// Plus vite que 250 images par seconde, la fenêtre prendrait au jeu un travail que personne ne voit : une
-/// souris à 8 000 Hz suffirait à la redessiner sans arrêt.
-const FASTEST_FRAME: Duration = Duration::from_millis(4);
+/// 60 images par seconde au plus : sans plafond, une souris à 8 000 Hz suffirait à redessiner sans arrêt.
+const FASTEST_FRAME: Duration = Duration::from_micros(16_600);
 /// Un aller-retour rapide vers une autre fenêtre ne coupe rien.
 const GRACE: Duration = Duration::from_millis(500);
 
@@ -86,6 +85,8 @@ struct Shared {
     painted: Mutex<Option<Instant>>,
     /// Faux quand une autre fenêtre est devant : un jeu, presque toujours.
     front: AtomicBool,
+    /// Notre fenêtre, pour demander à Windows si une autre la recouvre.
+    handle: Mutex<Option<system::Handle>>,
     seen: Mutex<Option<Seen>>,
     toast: OnceLock<toast::Toast>,
     /// Dernier fichier écrit, annoncé quelques secondes dans la fenêtre.
@@ -239,7 +240,11 @@ impl Shared {
             engine.send(Command::SetPreview(None));
         }
         tray.update(&s);
-        // Derrière un jeu, rien ne presse : la fenêtre ne se redessine plus à chaque niveau de son.
+        // Recouverte par un jeu, la fenêtre ne dessine plus rien. Wayland s'en charge ; Windows, non.
+        if !front && self.handle.lock().unwrap().as_ref().is_some_and(system::covered) {
+            return;
+        }
+        // À côté d'un jeu, rien ne presse : la fenêtre ne se redessine plus à chaque niveau de son.
         let pace = if front { Duration::ZERO } else if s.preview { SLOW_PREVIEW } else { Duration::from_secs(1) };
         let wait = pace.saturating_sub(self.painted.lock().unwrap().map_or(pace, |t| t.elapsed()));
         if let Some(c) = &*self.window.lock().unwrap() {
@@ -286,6 +291,7 @@ pub fn run(demo: bool, hidden: bool) {
         let r = window(&shared);
         *shared.window.lock().unwrap() = None;
         *shared.painted.lock().unwrap() = None;
+        *shared.handle.lock().unwrap() = None;
         shared.front.store(false, Ordering::Relaxed);
         engine.send(Command::SetPreview(None));
         system::give_back_memory();
@@ -321,6 +327,7 @@ fn window(shared: &Arc<Shared>) -> eframe::Result {
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
             *shared.window.lock().unwrap() = Some(cc.egui_ctx.clone());
+            *shared.handle.lock().unwrap() = system::handle(cc);
             Ok(Box::new(App::new(shared)))
         }),
     )

@@ -3076,6 +3076,7 @@ dependencies = [
  "libc",
  "nnnoiseless",
  "pipewire",
+ "raw-window-handle",
  "rfd",
  "rml_rtmp",
  "rustls",
