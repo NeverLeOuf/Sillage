@@ -270,7 +270,7 @@ fn read(f: &mut File, at: u64, n: u32) -> std::io::Result<Vec<u8>> {
 }
 
 /// L'inverse de `bits::to_sample`.
-fn to_stream(codec: Codec, d: &[u8], headers: &[Vec<u8>]) -> Vec<u8> {
+pub fn to_stream(codec: Codec, d: &[u8], headers: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(d.len() + 256);
     if codec == Codec::Av1 {
         // Délimiteur temporel. L'en-tête de séquence est déjà dans les images clés.

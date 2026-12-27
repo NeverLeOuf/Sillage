@@ -5,6 +5,7 @@
 
 mod capture;
 mod gpu;
+mod motion;
 mod player;
 mod scenes;
 mod settings;
@@ -12,6 +13,7 @@ mod system;
 mod theme;
 mod thumbs;
 mod toast;
+mod trail;
 mod tray;
 mod videos;
 mod widgets;
@@ -45,11 +47,13 @@ struct Prefs {
     toast: bool,
     /// Volume du lecteur, de 0 à 1.
     volume: f32,
+    /// Sans animations, même si le système les accepte.
+    calm: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { preview: true, background: true, replay_at_start: false, keep: 30, second_screen: false, toast: true, volume: 0.8 }
+        Prefs { preview: true, background: true, replay_at_start: false, keep: 30, second_screen: false, toast: true, volume: 0.8, calm: false }
     }
 }
 
@@ -98,6 +102,10 @@ struct Shared {
     news: Mutex<Option<(Instant, &'static str, PathBuf)>>,
     /// L'aperçu a été coupé parce que la fenêtre n'était plus visible.
     paused: AtomicBool,
+    /// Le système demande de réduire les animations.
+    calm: AtomicBool,
+    /// Sillage se lance avec la session. Lu à l'ouverture de la fenêtre, sur un autre fil.
+    autostart: OnceLock<bool>,
 }
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -341,6 +349,12 @@ fn window(shared: &Arc<Shared>) -> eframe::Result {
             theme::apply(&cc.egui_ctx);
             *shared.window.hold() = Some(cc.egui_ctx.clone());
             *shared.handle.hold() = system::handle(cc);
+            let (s, c) = (shared.clone(), cc.egui_ctx.clone());
+            std::thread::spawn(move || {
+                let _ = s.autostart.set(system::autostart());
+                s.calm.store(system::calm(), Ordering::Relaxed);
+                c.request_repaint();
+            });
             let mut app = App::new(shared);
             app.capture.importer = cc.get_proc_address.as_ref().and_then(|load| gpu::Importer::new(&**load));
             Ok(Box::new(app))
@@ -369,6 +383,10 @@ struct App {
     behind: Option<Instant>,
     last_frame: Option<Instant>,
     capture: capture::Capture,
+    trail: trail::Trail,
+    /// Derniers fichiers vus, et s'il y en a un que Vidéos n'a pas encore montré.
+    new_seen: [Option<PathBuf>; 2],
+    fresh: bool,
     scenes: scenes::Scenes,
     videos: videos::Videos,
     settings: settings::Page,
@@ -387,6 +405,9 @@ impl App {
             behind: None,
             last_frame: None,
             capture: Default::default(),
+            trail: Default::default(),
+            new_seen: [state.last_clip.clone(), state.last_recording.clone()],
+            fresh: false,
             scenes: Default::default(),
             videos: Default::default(),
             settings: Default::default(),
@@ -457,14 +478,25 @@ impl App {
         self.shared.front.load(Ordering::Relaxed)
     }
 
-    fn rail(&mut self, ui: &mut egui::Ui) {
+    /// Rend la place de « Vidéos », où se posent les clips.
+    fn rail(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.add_space(8.0);
+        let slider = Slider::new(ui, "écran");
+        let grow = self.trail.bump(ui.ctx());
+        let mut places = vec![];
         for (tab, pic, name) in [(Tab::Capture, icon::CAPTURE, "Capture"), (Tab::Videos, icon::FILM, "Vidéos"), (Tab::Settings, icon::GEAR, "Réglages")] {
-            if rail_button(ui, pic, name, self.tab == tab).clicked() {
+            let r = rail_button(ui, pic, name, self.tab == tab, if tab == Tab::Videos { grow } else { 1.0 });
+            if r.clicked() {
                 self.tab = tab;
             }
+            places.push((tab, r.rect));
         }
+        let place = |tab| places.iter().find(|p| p.0 == tab).map_or(egui::Rect::NOTHING, |p| p.1);
+        slider.show(ui, ui.max_rect().min, place(self.tab), theme::CARD, theme::CONTROL);
+        let home = place(Tab::Videos);
+        let dot = lit(ui, egui::Id::unique("nouveau"), self.fresh);
+        ui.painter().circle_filled(home.center_top() + egui::vec2(16.0, 12.0), 4.0 * dot, theme::ACCENT);
         // Ce qui tourne reste visible depuis tous les écrans.
         let mut running = vec![];
         if let Some(r) = &self.state.recording {
@@ -485,11 +517,12 @@ impl App {
                 ui.add_space(8.0);
             }
         });
+        home
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.spacing_mut().item_spacing.x = 16.0;
             if let Some(g) = &self.state.gpu {
                 ui.label(small(&g.name));
             }
@@ -563,6 +596,9 @@ impl eframe::App for App {
             Wish::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Wish::None => {}
         }
+        // Derrière un jeu, rien ne bouge : chaque changement s'affiche d'un coup.
+        motion::set_still(self.prefs.calm || self.shared.calm.load(Ordering::Relaxed) || !self.front());
+        self.watch_new();
         self.ask_preview(&ctx);
         self.receive_preview(&ctx, window);
         let (settings, prefs) = (self.draft.clone(), self.prefs.clone());
@@ -573,8 +609,8 @@ impl eframe::App for App {
         }
 
         let bar = |m: i8| egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(m, 0));
-        egui::Panel::bottom("état").exact_size(26.0).frame(bar(12)).show(ui, |ui| self.status(ui));
-        egui::Panel::left("navigation").exact_size(76.0).resizable(false).frame(bar(8)).show(ui, |ui| self.rail(ui));
+        egui::Panel::bottom("état").exact_size(24.0).show_separator_line(false).frame(bar(16)).show(ui, |ui| self.status(ui));
+        let home = egui::Panel::left("navigation").exact_size(80.0).resizable(false).show_separator_line(false).frame(bar(8)).show(ui, |ui| self.rail(ui)).inner;
         if let Some(a) = self.state.alert.clone() {
             let (i, c) = match a.level {
                 Level::Warning => (icon::WARNING, theme::AMBER),
@@ -585,11 +621,14 @@ impl eframe::App for App {
                 self.send(Command::DismissAlert);
             }
         }
+        let come = motion::enter(&ctx, egui::Id::unique("écran").with(self.tab as u8), motion::STANDARD);
+        ui.multiply_opacity(egui::lerp(0.4..=1.0, come));
         match self.tab {
             Tab::Capture => self.capture_tab(ui),
             Tab::Videos => self.videos_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         }
+        self.fly(&ctx, home);
         self.choices(&ctx);
 
         self.sync(&settings, &ctx);

@@ -3,6 +3,7 @@
 use crate::hold::Hold;
 use super::api::*;
 use super::modes::{self, Pc};
+use super::play::{Glimpse, Glimpses};
 use super::{Engine, Msg};
 use crate::bits::Codec;
 use std::sync::{mpsc, Arc, Mutex};
@@ -86,7 +87,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
             on_change();
         }
     });
-    Engine { tx, state, preview, last_image: Arc::new(Mutex::new(Some(Arc::new(picture(30))))), thread: Default::default() }
+    Engine { tx, state, preview, last_image: Arc::new(Mutex::new(Some(Arc::new(picture(30))))), past: None, thread: Default::default() }
 }
 
 fn apply(s: &mut State, c: Command) {
@@ -165,6 +166,25 @@ fn plan(s: &mut State) {
     let pc = Pc { codecs: Codec::ALL.into(), height: 1080, upload };
     modes::apply(&mut s.settings, &pc);
     (s.modes, s.stream_plan) = (modes::list(&pc), Some(modes::stream(&s.settings, &pc)));
+}
+
+/// Les images déjà vues par l'aperçu simulé.
+pub fn glimpses(step: Duration, changed: impl Fn() + Send + 'static) -> Glimpses {
+    let ((ask, asked), (tx, out)) = (mpsc::channel(), mpsc::channel());
+    std::thread::spawn(move || {
+        let (mut last, mut n) = (None::<Instant>, 0);
+        while asked.recv().is_ok() {
+            if last.is_none_or(|t| t.elapsed() >= step) {
+                last = Some(Instant::now());
+                n += 1;
+                if tx.send(Glimpse { taken: Instant::now(), image: picture(n * 40) }).is_err() {
+                    return;
+                }
+                changed();
+            }
+        }
+    });
+    Glimpses { ask, out }
 }
 
 /// Image de 480x270 : un dégradé et un carré blanc qui se déplace.

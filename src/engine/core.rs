@@ -11,6 +11,7 @@ use super::audio::{Block, Listen, Mixer, Sink, Tracks, MIC_TAIL};
 use super::live::Live;
 use super::modes::{self, Pc};
 use super::check;
+use super::play::{self, Kind};
 use super::output::{keep_last, write_clip, FileOutput, Format, Packet, Picture, ReplayBuffer};
 use super::platform::{self, camera, desktop, remote, sound};
 use super::scene::{plain, Stage};
@@ -124,6 +125,8 @@ struct Hub {
     /// Numéro de la capture en cours.
     now: u64,
     replay: Option<ReplayBuffer>,
+    /// Ce que contiennent les clips, pour les relire.
+    kind: Option<Kind>,
     /// Dates des repères encore couverts par les clips.
     marks: Vec<i64>,
     live: Option<Arc<Live>>,
@@ -338,13 +341,20 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     });
     let preview: Arc<Mutex<Option<Arc<PreviewFrame>>>> = Default::default();
     let last_image: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
-    let engine = Engine { tx: tx.clone(), state: state.clone(), preview: preview.clone(), last_image: last_image.clone(), thread: Default::default() };
+    let hub: Arc<Mutex<Hub>> = Default::default();
+    let h = hub.clone();
+    // Seule la copie des adresses se fait sous le verrou : les données sont partagées.
+    let past = move |after, step| {
+        let h = h.hold();
+        Some((h.kind?, h.replay.as_ref()?.glimpses(after, step, play::FOLLOW)))
+    };
+    let engine = Engine { tx: tx.clone(), state: state.clone(), preview: preview.clone(), last_image: last_image.clone(), past: Some(Arc::new(past)), thread: Default::default() };
     let thread = std::thread::Builder::new().name("moteur".into()).spawn(move || {
         let upload: Option<Upload> = load("debit.json");
         // En attendant la vraie carte, qui peut mettre un instant à répondre.
         let pc = Pc { codecs: Codec::ALL.into(), height: 1080, upload: upload.as_ref().map(|u| u.kbps) };
         let mut c = Core {
-            state, tx, hub: Default::default(), session: None, number: 0, source, opening: false, waiting: vec![], workers: vec![], ids: 0, pc,
+            state, tx, hub, session: None, number: 0, source, opening: false, waiting: vec![], workers: vec![], ids: 0, pc,
             restarted: None, warned: false, watch: None, no_share: false, preview, last_image, keys, talking: false, testing: false, usage: None,
         };
         c.edit(|s| s.upload = upload);
@@ -954,7 +964,11 @@ impl Core {
                     return Ok(());
                 }
                 let seconds = self.settings().clip_seconds;
-                self.hub.hold().replay = Some(ReplayBuffer::new(seconds, replay_memory()));
+                let kind = self.session.as_ref().map(|s| Kind { codec: s.format.codec, size: (s.format.width, s.format.height), fps: s.format.fps });
+                {
+                    let mut h = self.hub.hold();
+                    (h.replay, h.kind) = (Some(ReplayBuffer::new(seconds, replay_memory())), kind);
+                }
                 self.edit(|s| s.replay = Some(Replay::default()));
                 self.key();
                 Ok(())

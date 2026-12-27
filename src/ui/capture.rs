@@ -1,6 +1,7 @@
 //! Écran principal : l'aperçu, les derniers instants et les commandes.
 
 use crate::hold::Hold;
+use super::motion;
 use super::theme::{self, icon};
 use super::widgets::*;
 use super::{App, Tab};
@@ -34,10 +35,11 @@ pub struct Capture {
     stop_stream: Option<Instant>,
 }
 
-const MODES: [(Mode, &str, &str, &str); 3] = [
-    (Mode::Competitive, icon::LIGHTNING, "Compétitif", "Le plus léger"),
-    (Mode::Balanced, icon::SCALES, "Équilibré", "Recommandé"),
-    (Mode::Quality, icon::CLAPPER, "Qualité", "Montage et YouTube"),
+const MODES: [(Mode, &str, &str); 4] = [
+    (Mode::Competitive, "Compétitif", "Le plus léger"),
+    (Mode::Balanced, "Équilibré", "Recommandé"),
+    (Mode::Quality, "Qualité", "Pour le montage"),
+    (Mode::Custom, "Expert", "Vous réglez tout"),
 ];
 
 pub const QUALITIES: [(Quality, &str, &str); 5] = [
@@ -142,24 +144,25 @@ impl App {
     }
 
     pub fn capture_tab(&mut self, ui: &mut Ui) {
-        let side = egui::Frame::new().fill(theme::SIDE).inner_margin(egui::Margin::same(0));
-        egui::Panel::right("commandes").exact_size(308.0).resizable(false).frame(side).show(ui, |ui| {
+        // La frise passe sous tout le reste : c'est elle qui raconte la partie.
+        let strip = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 12 });
+        egui::Panel::bottom("instants").exact_size(148.0).show_separator_line(false).frame(strip).show(ui, |ui| self.trail(ui));
+        let side = egui::Frame::new().fill(theme::BG);
+        egui::Panel::right("commandes").exact_size(312.0).resizable(false).show_separator_line(false).frame(side).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 16, top: 8, bottom: 8 }).show(ui, |ui| {
                     self.record_box(ui);
-                    gap(ui);
+                    ui.add_space(24.0);
                     self.stream_box(ui);
-                    gap(ui);
+                    ui.add_space(24.0);
                     self.sound_box(ui);
-                    gap(ui);
+                    ui.add_space(24.0);
                     self.layers_box(ui);
                 });
             });
         });
-        let tool = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(12, 0));
-        egui::Panel::top("source").exact_size(52.0).show_separator_line(false).frame(tool).show(ui, |ui| self.source_bar(ui));
-        let strip = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 10 });
-        egui::Panel::bottom("instants").exact_size(108.0).show_separator_line(false).frame(strip).show(ui, |ui| self.replay_box(ui));
+        let tool = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 0));
+        egui::Panel::top("source").exact_size(48.0).show_separator_line(false).frame(tool).show(ui, |ui| self.source_bar(ui));
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| self.preview(ui));
     }
 
@@ -213,19 +216,22 @@ impl App {
     }
 
     fn preview(&mut self, ui: &mut Ui) {
-        let area = ui.available_rect_before_wrap().shrink2(vec2(12.0, 0.0));
+        let area = ui.available_rect_before_wrap();
+        let area = Rect::from_min_max(pos2(area.left() + 16.0, area.top()), pos2(area.right() - 8.0, area.bottom()));
         let live = self.capture.live;
         // En veille, la dernière image vue reste, assombrie.
         let view = self.capture.view.filter(|_| self.prefs.preview && self.state.source.is_some());
         let ratio = view.map_or(16.0 / 9.0, |(_, w, h)| w as f32 / h.max(1) as f32);
         let size = if area.width() / area.height() > ratio { vec2(area.height() * ratio, area.height()) } else { vec2(area.width(), area.width() / ratio) };
         let rect = Rect::from_center_size(area.center(), size);
-        ui.painter().rect_filled(area, 8, theme::FIELD);
+        // Le cadre épouse l'image. Sans image, il prend toute la place.
+        let area = if view.is_some() { rect } else { area };
+        ui.painter().rect_filled(area, theme::CARD, theme::FIELD);
 
         if let Some((id, ..)) = view {
             // Une image fixe est assombrie, pour ne pas passer pour le direct.
             let tint = if live { Color32::WHITE } else { Color32::from_gray(90) };
-            egui::Image::new((id, rect.size())).corner_radius(8).tint(tint).paint_at(ui, rect);
+            egui::Image::new((id, rect.size())).corner_radius(theme::CARD).tint(tint).paint_at(ui, rect);
         }
         if self.state.source.is_none() {
             return self.first_choice(ui, area);
@@ -249,26 +255,39 @@ impl App {
         if live {
             self.edit_layers(ui, rect);
         }
-        let (width, edge) = if self.state.recording.is_some() { (2.0, theme::RED) } else { (1.0, theme::LINE) };
-        ui.painter().rect_stroke(area, 8, Stroke::new(width, edge), StrokeKind::Inside);
+        let hot = lit(ui, egui::Id::unique("cadre"), self.state.recording.is_some());
+        ui.painter().rect_stroke(area, theme::CARD, Stroke::new(1.0 + hot, theme::LINE.lerp_to_gamma(theme::RED, hot)), StrokeKind::Inside);
         self.news(ui, area);
     }
 
     /// Annonce le dernier fichier écrit, en bas de l'aperçu.
     fn news(&mut self, ui: &mut Ui, area: Rect) {
-        const SHOWN: Duration = Duration::from_secs(6);
+        const SHOWN: f32 = 6.0;
         let news = self.shared.news.hold().clone();
-        let Some((_, text, path)) = news.filter(|n| n.0.elapsed() < SHOWN) else { return };
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
-        let width = area.width().min(420.0) - 24.0;
-        let place = Rect::from_min_size(area.left_bottom() + vec2(12.0, -52.0), vec2(width, 40.0));
+        let Some((at, text, path)) = news.filter(|n| n.0.elapsed().as_secs_f32() < SHOWN) else { return };
+        let left = SHOWN - at.elapsed().as_secs_f32();
+        let id = egui::Id::unique("nouvelle").with(at);
+        let come = motion::enter(ui.ctx(), id, motion::STANDARD);
+        let go = if motion::still() { 1.0 } else { motion::part(left, 0.0, motion::MICRO) };
+        ui.ctx().request_repaint_after(Duration::from_secs_f32(if go < 1.0 { 0.0 } else { left - motion::MICRO }));
+        let width = area.width().min(424.0) - 32.0;
+        // Elle monte de sous le bord : l'aperçu ne bouge pas.
+        let place = Rect::from_min_size(area.left_bottom() + vec2(16.0, -56.0 + 24.0 * (1.0 - come)), vec2(width, 40.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
-            egui::Frame::new().fill(theme::SIDE).stroke(Stroke::new(1.0, theme::EDGE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+            ui.multiply_opacity(come * go);
+            egui::Frame::new().fill(theme::SIDE).stroke(Stroke::new(1.0, theme::EDGE)).corner_radius(theme::CARD).inner_margin(egui::Margin::symmetric(16, 8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.set_height(24.0);
                     ui.label(title(text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.link("Ouvrir").clicked() {
-                            super::system::open(&path);
+                            if path.extension().is_some_and(|e| e == "mp4") {
+                                let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                                self.watch(ui.ctx(), path.clone(), name);
+                                self.tab = Tab::Videos;
+                            } else {
+                                super::system::open(&path);
+                            }
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(egui::Label::new(dim(path.file_stem().unwrap_or_default().to_string_lossy())).truncate());
@@ -283,20 +302,20 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_center_size(area.center(), vec2(460.0, 150.0))), |ui| {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("Que voulez-vous filmer ?").heading().size(20.0));
-                ui.add_space(2.0);
+                ui.add_space(4.0);
                 let info = self.state.modes.iter().find(|m| m.mode == self.draft.mode);
                 ui.label(dim(match (&self.state.gpu, info) {
                     (Some(g), Some(m)) if g.problem.is_none() => format!("{} reconnue, réglages prêts en {}p.", g.name, m.height),
                     _ => "L'image apparaît ici avant d'enregistrer.".into(),
                 }));
-                ui.add_space(14.0);
+                ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!self.state.busy, |ui| {
-                        let size = vec2((ui.available_width() - ui.spacing().item_spacing.x) / 2.0, 42.0);
+                        let size = vec2((ui.available_width() - ui.spacing().item_spacing.x) / 2.0, 40.0);
                         if strong(ui, with_icon(icon::WINDOW, "Mon jeu"), theme::KEEP, theme::KEEP_HOVER, size).clicked() {
                             self.choose_source(SourceKind::Window);
                         }
-                        if ui.add(wide_button(with_icon(icon::SCREEN, "Tout l'écran"), size)).clicked() {
+                        if wide(ui, with_icon(icon::SCREEN, "Tout l'écran"), size).clicked() {
                             self.choose_source(SourceKind::Screen);
                         }
                     });
@@ -305,129 +324,64 @@ impl App {
         });
     }
 
-    fn replay_box(&mut self, ui: &mut Ui) {
-        let total = self.draft.clip_seconds;
-        let mut on = self.state.replay.is_some();
-        let kept = self.state.replay.as_ref().map_or(0.0, |r| r.seconds);
-        self.prefs.keep = self.prefs.keep.clamp(5, total);
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(self.state.source.is_some() && !self.state.busy, |ui| {
-                if switch(ui, &mut on, "Derniers instants").changed() {
-                    self.send(Command::SetReplay(on));
-                }
-            });
-            ui.label(title("Derniers instants"));
-            let text = match &self.state.replay {
-                None => format!("Désactivés. Une fois activés, Sillage garde en mémoire les {} qui précèdent.", span(total)),
-                Some(r) if kept + 1.0 < total as f32 => format!("{} sur {} ({} en mémoire)", span(kept as u32), span(total), size(r.bytes)),
-                Some(r) => format!("{} en mémoire ({})", span(total), size(r.bytes)),
-            };
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if on {
-                    let label = with_icon(icon::CLIP, &format!("Garder {}", span(self.prefs.keep)));
-                    if strong(ui, label, theme::KEEP, theme::KEEP_HOVER, vec2(130.0, 28.0)).clicked() {
-                        self.send(Command::SaveClip((self.prefs.keep < total).then_some(self.prefs.keep)));
-                    }
-                    if let Some(k) = self.state.key(Action::Clip) {
-                        ui.label(small(k)).on_hover_text(format!("En jeu, cette touche garde tout : {}.", span(total)));
-                    }
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(dim(text)).truncate()));
-            });
-        });
-        self.timeline(ui, total, kept);
-    }
-
-    /// La frise : maintenant à droite, le passé à gauche. On y glisse le début du clip.
-    fn timeline(&mut self, ui: &mut Ui, total: u32, kept: f32) {
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click_and_drag());
-        let band = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 16.0));
-        let x = |ago: f32| band.right() - band.width() * (ago / total as f32).clamp(0.0, 1.0);
-        let on = self.state.replay.is_some();
-        if on {
-            if let Some(p) = r.interact_pointer_pos() {
-                let ago = ((band.right() - p.x) / band.width() * total as f32).round() as i64;
-                self.prefs.keep = ago.clamp(5, total as i64) as u32;
-            }
-            r.clone().on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
-        }
-        let p = ui.painter_at(rect.expand(1.0));
-        p.rect_filled(band, 6, theme::FIELD);
-        if on {
-            let from = x(self.prefs.keep as f32);
-            let waves = self.shared.waves.hold();
-            p.rect_filled(Rect::from_x_y_ranges(from..=band.right(), band.y_range()), 6, theme::KEPT);
-            // Un trait tous les 3 pixels : le plus fort des niveaux de cet intervalle.
-            let n = (band.width() / 3.0) as usize;
-            let per = total as f32 * 10.0 / n as f32;
-            for i in 0..n {
-                let (a, b) = ((i as f32 * per) as usize, ((i + 1) as f32 * per).ceil() as usize);
-                if a as f32 / 10.0 > kept || a >= waves.levels.len() {
-                    break;
-                }
-                let v = waves.levels.iter().rev().skip(a).take(b - a).fold(0.0f32, |m, v| m.max(*v));
-                let px = band.right() - 1.5 - i as f32 * 3.0;
-                let h = (v.sqrt() * band.height() * 0.42).max(1.0);
-                let c = if px >= from { theme::ACCENT } else { theme::EDGE };
-                p.line_segment([pos2(px, band.center().y - h), pos2(px, band.center().y + h)], Stroke::new(1.5, c));
-            }
-            for m in self.state.replay.iter().flat_map(|r| &r.marks) {
-                p.line_segment([pos2(x(*m), band.top()), pos2(x(*m), band.bottom())], Stroke::new(1.5, theme::AMBER));
-            }
-            p.line_segment([pos2(from, band.top()), pos2(from, band.bottom())], Stroke::new(2.0, Color32::WHITE));
-            p.rect_filled(Rect::from_center_size(pos2(from, band.center().y), vec2(7.0, 18.0)), 2, Color32::WHITE);
-        }
-        p.rect_stroke(band, 6, Stroke::new(1.0, theme::LINE), StrokeKind::Inside);
-        let step = [5, 10, 15, 30, 60].into_iter().find(|s| total / s <= 8).unwrap_or(60);
-        for t in (0..=total).step_by(step as usize) {
-            let (align, text) = match t {
-                0 => (Align2::RIGHT_BOTTOM, "maintenant".to_string()),
-                t if t == total => (Align2::LEFT_BOTTOM, format!("-{}", span(t))),
-                t => (Align2::CENTER_BOTTOM, format!("-{}", span(t))),
-            };
-            p.text(pos2(x(t as f32), rect.bottom()), align, text, FontId::proportional(11.0), if on { theme::DIM } else { theme::EDGE });
-        }
-    }
-
+    /// Un seul bouton. À l'enregistrement, il devient « Arrêter » et laisse sortir la pause et le repère.
     fn record_box(&mut self, ui: &mut Ui) {
-        let ready = self.state.source.is_some() && !self.state.busy;
-        let wide = vec2(ui.available_width(), 44.0);
+        const SIDE: f32 = 48.0;
         let recording = self.state.recording.clone();
-        ui.add_enabled_ui(ready || recording.is_some(), |ui| match &recording {
-            None => {
-                if strong(ui, with_icon(icon::RECORD, "Enregistrer"), theme::RED, theme::RED_HOVER, wide).clicked() {
-                    self.send(Command::StartRecording);
+        let ready = self.state.source.is_some() && !self.state.busy || recording.is_some();
+        let (area, all) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+        let on = recording.is_some();
+        let t = motion::glide(ui.ctx(), all.id.with("ouvert"), on as u8 as f32, motion::STANDARD);
+        let main = Rect::from_min_max(area.min, pos2(area.right() - 2.0 * (SIDE + 8.0) * t, area.bottom()));
+        let r = ui.interact(main, all.id.with("principal"), if ready { Sense::click() } else { Sense::hover() });
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, if on { "Arrêter" } else { "Enregistrer" }));
+        let hover = lit(ui, r.id, r.hovered() || r.has_focus());
+        let time = recording.as_ref().map(|r| clock(r.seconds as u64));
+        motion::scaled(ui, |ui| {
+            let scale = motion::sink(ui, &r);
+            let mut p = ui.painter_at(main);
+            if !ready {
+                p.multiply_opacity(0.4);
+            }
+            let fill = theme::RED.lerp_to_gamma(theme::CONTROL, t);
+            p.rect_filled(main, theme::RADIUS, fill.lerp_to_gamma(theme::RED_HOVER.lerp_to_gamma(theme::HOVER, t), hover));
+            // Le rond devient un carré : le même objet, au même endroit.
+            let left = egui::lerp(main.center().x - 48.0..=main.left() + 24.0, t);
+            let dot = Rect::from_center_size(pos2(left, main.center().y), vec2(12.0, 12.0));
+            p.rect_filled(dot, egui::lerp(6.0..=2.0, t), Color32::WHITE.lerp_to_gamma(theme::RED_HOVER, t));
+            // Un mot monte pendant que l'autre arrive par-dessous : ils ne se chevauchent jamais.
+            let word = |up: f32, seen: f32, text: String| {
+                let at = pos2(left + 16.0, main.center().y + up);
+                p.text(at, Align2::LEFT_CENTER, text, FontId::new(14.0, theme::bold()), Color32::WHITE.gamma_multiply(seen));
+            };
+            word(-24.0 * t, 1.0 - t, "Enregistrer".into());
+            word(24.0 * (1.0 - t), t, format!("Arrêter\u{2002}{}", time.unwrap_or_else(|| clock(0))));
+            (r.clone(), scale)
+        });
+        if r.clicked() {
+            self.send(if on { Command::StopRecording } else { Command::StartRecording });
+        }
+        if t > 0.0 {
+            let place = Rect::from_min_size(pos2(main.right() + 8.0, area.top()), vec2(2.0 * SIDE + 8.0, area.height()));
+            // À part : ce qui dépasse encore du bord ne doit pas élargir la colonne.
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(place).layout(Layout::left_to_right(Align::Center)));
+            {
+                let ui = &mut child;
+                ui.set_clip_rect(area.intersect(ui.clip_rect()));
+                ui.multiply_opacity(t);
+                let paused = recording.as_ref().is_some_and(|r| r.paused);
+                let (i, help) = if paused { (icon::RECORD, "Reprendre") } else { (icon::PAUSE, "Mettre en pause") };
+                let b = wide(ui, RichText::new(i).size(16.0).family(theme::bold()), vec2(SIDE, area.height()));
+                if b.on_hover_text(with_key(help, self.state.key(Action::Pause))).clicked() && on {
+                    self.send(Command::Pause(!paused));
+                }
+                let b = wide(ui, RichText::new(icon::MARK).size(16.0), vec2(SIDE, area.height()));
+                if b.on_hover_text(with_key("Poser un repère", self.state.key(Action::Mark))).clicked() && on {
+                    self.send(Command::Mark);
                 }
             }
-            Some(r) => {
-                ui.horizontal(|ui| {
-                    let small = vec2(46.0, 44.0);
-                    let text = with_icon(icon::STOP, &format!("Arrêter  {}", clock(r.seconds as u64)));
-                    let main = vec2(ui.available_width() - 2.0 * (small.x + ui.spacing().item_spacing.x), 44.0);
-                    if strong(ui, text, theme::CHOSEN, theme::EDGE, main).clicked() {
-                        self.send(Command::StopRecording);
-                    }
-                    let (i, help) = if r.paused { (icon::RECORD, "Reprendre") } else { (icon::PAUSE, "Mettre en pause") };
-                    let b = ui.add(wide_button(RichText::new(i).size(16.0).family(theme::bold()), small));
-                    if b.on_hover_text(with_key(help, self.state.key(Action::Pause))).clicked() {
-                        self.send(Command::Pause(!r.paused));
-                    }
-                    let b = ui.add(wide_button(RichText::new(icon::MARK).size(16.0), small));
-                    if b.on_hover_text(with_key("Poser un repère", self.state.key(Action::Mark))).clicked() {
-                        self.send(Command::Mark);
-                    }
-                });
-            }
-        });
-        if let Some(r) = &recording {
-            let name = r.path.file_stem().unwrap_or_default().to_string_lossy();
-            let marks = match r.marks.len() {
-                0 => String::new(),
-                n => format!(", {n} repère{}", plural(n as u64)),
-            };
-            ui.label(small(format!("{name}, {}{marks}", size(r.bytes))));
         }
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         self.mode_box(ui);
     }
 
@@ -437,46 +391,45 @@ impl App {
             ui.label(RichText::new(with_icon(icon::WARNING, problem)).color(theme::AMBER));
             return;
         }
-        let d = &self.draft;
-        let own = format!("{}, {}, {} images/s", codec_name(d.codec), d.max_height.map_or("taille de la source".into(), |h| format!("{h}p")), d.fps);
-        if self.state.recording.is_some() {
-            let name = MODES.iter().find(|m| m.0 == d.mode).map_or("Expert", |m| m.2);
-            ui.label(small(format!("Mode {name}. Il se change à l'arrêt.")));
-            return;
-        }
         if self.state.modes.is_empty() {
             ui.label(small("Recherche de la carte graphique…"));
             return;
         }
-        let mut chosen = None;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            for (mode, pic, name, tag) in MODES {
-                let Some(i) = self.state.modes.iter().find(|i| i.mode == mode) else { continue };
-                let detail = format!("{}p, {} images/s, environ {}/h", i.height, i.fps, size(i.mb_per_hour as u64 * 1_000_000));
-                if choice_card(ui, d.mode == mode, pic, name, tag, &detail).clicked() {
-                    chosen = Some(mode);
-                }
-            }
-            if choice_card(ui, d.mode == Mode::Custom, icon::SLIDERS, "Expert", "", if d.mode == Mode::Custom { &own } else { "Pour tout régler soi-même" }).clicked() {
-                chosen = Some(Mode::Custom);
-            }
-        });
-        if let Some(m) = chosen.filter(|m| *m != self.draft.mode) {
-            self.draft.mode = m;
-            if m == Mode::Custom {
+        let recording = self.state.recording.as_ref();
+        let known: Vec<_> = MODES.iter().filter(|m| m.0 == Mode::Custom || self.state.modes.iter().any(|i| i.mode == m.0)).map(|m| (m.0, m.1)).collect();
+        let mut mode = self.draft.mode;
+        let width = ui.available_width();
+        ui.add_enabled_ui(recording.is_none(), |ui| segments(ui, &mut mode, &known, Some(width)));
+        if mode != self.draft.mode {
+            self.draft.mode = mode;
+            if mode == Mode::Custom {
                 // Partir de ce que le mode précédent avait choisi.
                 let s = &self.state.settings;
                 (self.draft.codec, self.draft.quality, self.draft.max_height, self.draft.fps) = (s.codec, s.quality, s.max_height, s.fps);
             }
         }
-        if self.state.replay.is_some() {
-            ui.label(small("Changer l'image vide les derniers instants."));
-        }
-        if self.draft.mode == Mode::Custom {
-            ui.add_space(4.0);
-            self.image_details(ui);
-        }
+        // Toujours deux lignes : rien ne bouge en dessous, quel que soit le mode.
+        let d = &self.draft;
+        let what = MODES.iter().find(|m| m.0 == mode).map_or("", |m| m.2);
+        let what = if self.state.replay.is_some() { format!("{what}. Le changer vide la frise.") } else { what.into() };
+        let (first, second) = match (recording, self.state.modes.iter().find(|i| i.mode == mode)) {
+            (Some(r), _) => {
+                let marks = match r.marks.len() {
+                    0 => String::new(),
+                    n => format!(", {n} repère{}", plural(n as u64)),
+                };
+                (r.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), format!("{}{marks}. Le mode se change à l'arrêt.", size(r.bytes)))
+            }
+            (None, Some(i)) => (what, format!("{}p, {} images/s, environ {}/h", i.height, i.fps, size(i.mb_per_hour as u64 * 1_000_000))),
+            (None, None) => (what, format!("{}, {}, {} images/s", codec_name(d.codec), d.max_height.map_or("taille de la source".into(), |h| format!("{h}p")), d.fps)),
+        };
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add(egui::Label::new(RichText::new(first).small()).truncate());
+            ui.add(egui::Label::new(small(second)).truncate());
+        });
+        let open = mode == Mode::Custom && self.state.recording.is_none();
+        motion::unfold(ui, "expert", open, |ui| self.image_details(ui));
     }
 
     fn image_details(&mut self, ui: &mut Ui) {
@@ -513,7 +466,7 @@ impl App {
             // Un format que la carte ne sait pas écrire n'est pas un choix.
             let codecs: Vec<_> = Codec::ALL.into_iter().filter(|c| codecs.contains(c) || *c == d.codec).map(|c| (c, codec_name(c))).collect();
             line(ui, "Format", &mut |ui| {
-                segments(ui, &mut d.codec, &codecs);
+                segments(ui, &mut d.codec, &codecs, None);
             });
             line(ui, "Images/s", &mut |ui| {
                 select(ui, "cadence", ui.available_width(), d.fps.to_string(), |ui| {
@@ -556,7 +509,7 @@ impl App {
                 }
             });
         });
-        let wide = vec2(ui.available_width(), 32.0);
+        let size = vec2(ui.available_width(), 32.0);
         if let Some(s) = self.state.stream.clone() {
             let (color, text) = match s.status {
                 StreamStatus::Live => (theme::GREEN, format!("En direct, {}", mbps(s.kbps))),
@@ -571,12 +524,12 @@ impl App {
             // Un clic malheureux ne doit pas couper le direct.
             let sure = self.capture.stop_stream.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
             if sure {
-                if strong(ui, "Confirmer l'arrêt du direct", theme::RED, theme::RED_HOVER, wide).clicked() {
+                if strong(ui, "Confirmer l'arrêt du direct", theme::RED, theme::RED_HOVER, size).clicked() {
                     self.capture.stop_stream = None;
                     self.send(Command::StopStream);
                 }
                 ui.ctx().request_repaint_after(Duration::from_secs(1));
-            } else if ui.add(wide_button("Arrêter le direct", wide)).clicked() {
+            } else if wide(ui, "Arrêter le direct", size).clicked() {
                 self.capture.stop_stream = Some(Instant::now());
             }
             return;
@@ -590,14 +543,14 @@ impl App {
             None
         };
         if let Some((what, add)) = missing {
-            if ui.add(wide_button(add, wide)).clicked() {
+            if wide(ui, add, size).clicked() {
                 self.open_stream_settings();
             }
             ui.label(small(format!("Il manque {what} de {service}. À faire une seule fois.")));
             return;
         }
         ui.add_enabled_ui(self.state.source.is_some() && !self.state.busy, |ui| {
-            if ui.add(wide_button(with_icon(icon::LIVE, &format!("Passer en direct sur {service}")), wide)).clicked() {
+            if wide(ui, with_icon(icon::LIVE, &format!("Passer en direct sur {service}")), size).clicked() {
                 self.capture.stop_stream = None;
                 self.send(Command::StartStream);
             }
@@ -710,7 +663,7 @@ impl App {
             let words = self.capture.search.to_lowercase();
             let found: Vec<_> = list.iter().filter(|c| format!("{} {}", c.title, c.app).to_lowercase().contains(&words)).collect();
             egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for c in &found {
                     let i = if c.app.is_empty() { icon::SCREEN } else { icon::WINDOW };
                     let b = Button::new((with_icon(i, &c.title), egui::Atom::grow(), small(&c.app)));
@@ -773,10 +726,4 @@ pub fn service_name(s: Service) -> &'static str {
         Service::Kick => "Kick",
         Service::Custom => "votre serveur",
     }
-}
-
-fn gap(ui: &mut Ui) {
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
 }

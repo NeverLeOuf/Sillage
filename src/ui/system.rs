@@ -18,6 +18,33 @@ pub fn give_back_memory() {
     }
 }
 
+/// Vrai si le système demande de réduire les animations. Peut attendre le bureau : à appeler sur un autre fil.
+#[cfg(target_os = "linux")]
+pub fn calm() -> bool {
+    use ashpd::desktop::settings::{ReducedMotion, Settings};
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return false };
+    rt.block_on(async {
+        let Ok(s) = Settings::new().await else { return false };
+        // KDE règle la vitesse de ses animations : zéro veut dire aucune.
+        let kde = s.read::<String>("org.kde.kdeglobals.KDE", "AnimationDurationFactor").await;
+        if kde.is_ok_and(|f| f.parse::<f32>().is_ok_and(|f| f < 0.01)) {
+            return true;
+        }
+        if s.reduced_motion().await.is_ok_and(|r| r == ReducedMotion::ReducedMotion) {
+            return true;
+        }
+        s.read::<bool>("org.gnome.desktop.interface", "enable-animations").await.is_ok_and(|on| !on)
+    })
+}
+
+#[cfg(windows)]
+pub fn calm() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    let mut on = windows::core::BOOL(1);
+    let asked = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&raw mut on as *mut _), Default::default()) };
+    asked.is_ok() && !on.as_bool()
+}
+
 /// Fenêtre de Sillage, telle que Windows la nomme.
 pub type Handle = isize;
 

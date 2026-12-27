@@ -1,5 +1,6 @@
 //! Écran des réglages.
 
+use super::motion;
 use super::theme::{self, icon};
 use super::widgets::*;
 use super::{system, App};
@@ -25,7 +26,7 @@ pub enum Section {
 pub struct Page {
     pub section: Section,
     show_key: bool,
-    /// Lu une fois à l'ouverture : interroger le système à chaque image serait lent.
+    /// Tel qu'on vient de le changer ici.
     autostart: Option<bool>,
     error: Option<String>,
     listed: Option<Instant>,
@@ -37,8 +38,10 @@ pub struct Page {
 impl App {
     pub fn settings_tab(&mut self, ui: &mut Ui) {
         let side = egui::Frame::new().fill(theme::SIDE).inner_margin(egui::Margin::same(8));
-        egui::Panel::left("rubriques").exact_size(180.0).resizable(false).frame(side).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+        egui::Panel::left("rubriques").exact_size(184.0).show_separator_line(false).resizable(false).frame(side).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let slider = Slider::new(ui, "rubrique");
+            let mut place = egui::Rect::NOTHING;
             for (s, name) in [
                 (Section::Video, "Image"),
                 (Section::Sound, "Son"),
@@ -49,14 +52,24 @@ impl App {
                 (Section::Check, "Tester mon PC"),
             ] {
                 let on = self.settings.section == s;
-                let b = Button::new((name, egui::Atom::grow())).frame_when_inactive(on).selected(on).min_size(vec2(164.0, 30.0));
-                if ui.add(b).clicked() {
+                let color = theme::DIM.lerp_to_gamma(theme::TEXT, lit(ui, ui.scope_id().with(name), on));
+                let b = Button::new((RichText::new(name).color(color), egui::Atom::grow())).fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::NONE).min_size(vec2(ui.available_width(), 32.0));
+                let r = motion::press(ui, |ui| {
+                    ui.spacing_mut().button_padding.x = 12.0;
+                    ui.add(b)
+                });
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
+                if r.clicked() {
                     self.settings.section = s;
                     self.settings.show_key = false;
                 }
+                if self.settings.section == s {
+                    place = r.rect;
+                }
             }
+            slider.show(ui, ui.max_rect().min, place, theme::RADIUS, theme::CONTROL);
         });
-        let page = egui::Frame::new().inner_margin(egui::Margin::symmetric(28, 18));
+        let page = egui::Frame::new().inner_margin(egui::Margin::symmetric(32, 24));
         egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(theme::BG)).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 page.show(ui, |ui| {
@@ -85,7 +98,7 @@ impl App {
             ui.set_max_width(460.0);
             self.mode_box(ui);
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.label(small("Compétitif demande le moins de travail à la carte graphique. AV1 et HEVC donnent des fichiers plus petits que H.264 pour la même image, mais H.264 se lit partout."));
     }
 
@@ -163,7 +176,7 @@ impl App {
         ui.add_space(8.0);
         let d = &mut self.draft;
         setting(ui, "Plateforme", "", |ui| {
-            segments(ui, &mut d.service, &[(Service::Twitch, "Twitch"), (Service::YouTube, "YouTube"), (Service::Kick, "Kick"), (Service::Custom, "Autre serveur")])
+            segments(ui, &mut d.service, &[(Service::Twitch, "Twitch"), (Service::YouTube, "YouTube"), (Service::Kick, "Kick"), (Service::Custom, "Autre serveur")], None)
         });
         if super::capture::needs_url(d.service) {
             let help = if d.service == Service::Kick { "Kick la donne à côté de la clé." } else { "Elle commence par rtmp:// ou rtmps://" };
@@ -192,7 +205,7 @@ impl App {
             if ui.link(with_icon(icon::LINK, "Trouver ma clé")).clicked() {
                 system::open(p);
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         }
         let help = match &self.state.stream_plan {
             Some(p) if d.stream_auto => format!("Choisi pour vous : {}.", super::capture::plan_text(p)),
@@ -283,8 +296,8 @@ impl App {
             let taken = wanted.is_some() && works.is_none() && !waiting;
             setting(ui, a.name(), if taken { "Déjà prise par un autre logiciel : choisissez-en une autre." } else { "" }, |ui| {
                 let text = if waiting { "Appuyez, par exemple Alt+F8" } else { wanted.as_deref().unwrap_or("Aucune") };
-                let color = if taken { theme::AMBER } else { theme::TEXT };
-                if ui.add(wide_button(RichText::new(text).color(color), vec2(180.0, 28.0)).selected(waiting)).clicked() {
+                let color = if waiting { theme::ACCENT } else if taken { theme::AMBER } else { theme::TEXT };
+                if wide(ui, RichText::new(text).color(color), vec2(180.0, 28.0)).clicked() {
                     self.settings.key = Some(a);
                 }
                 if wanted.is_some() && icon_button(ui, icon::CLOSE, theme::DIM, "Retirer cette touche").clicked() {
@@ -358,7 +371,15 @@ impl App {
         setting(ui, "Confirmer en jeu", help, |ui| switch(ui, &mut self.prefs.toast, "Confirmer en jeu"));
         let help = "Pour surveiller l'image sur un second écran. Cinq images par seconde : la carte graphique travaille un peu plus pendant le jeu.";
         setting(ui, "Garder l'aperçu pendant le jeu", help, |ui| switch(ui, &mut self.prefs.second_screen, "Garder l'aperçu pendant le jeu"));
-        let mut auto = *self.settings.autostart.get_or_insert_with(system::autostart);
+        let system = self.shared.calm.load(std::sync::atomic::Ordering::Relaxed);
+        let help = if system { "Votre système le demande déjà : les animations sont coupées." } else { "Tout s'affiche d'un coup. Sillage suit aussi le réglage de votre système." };
+        ui.add_enabled_ui(!system, |ui| {
+            let mut calm = self.prefs.calm || system;
+            if setting(ui, "Réduire les animations", help, |ui| switch(ui, &mut calm, "Réduire les animations")).changed() {
+                self.prefs.calm = calm;
+            }
+        });
+        let mut auto = self.settings.autostart.or(self.shared.autostart.get().copied()).unwrap_or(false);
         let r = setting(ui, "Lancer Sillage avec ma session", "Il démarre sans ouvrir de fenêtre.", |ui| switch(ui, &mut auto, "Lancer avec la session"));
         if r.changed() {
             match system::set_autostart(auto) {
@@ -396,7 +417,7 @@ impl App {
         });
         if let Some(c) = &self.state.check {
             ui.add_space(8.0);
-            egui::Frame::new().fill(theme::FIELD).inner_margin(12).corner_radius(theme::RADIUS).show(ui, |ui| {
+            egui::Frame::new().fill(theme::FIELD).inner_margin(12).corner_radius(theme::CARD).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for l in &c.lines {
                     ui.label(RichText::new(l).monospace());

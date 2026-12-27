@@ -185,7 +185,7 @@ impl App {
             let (pic, name) = layer_name(&l.kind, &self.state.cameras);
             let on = self.scenes.selected == Some(i);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (e, help) = if l.visible { (icon::EYE, "Cacher ce calque") } else { (icon::EYE_OFF, "Montrer ce calque") };
                     if icon_button(ui, e, theme::DIM, help).clicked() {
@@ -313,7 +313,7 @@ impl App {
         if b.width() > 60.0 && b.height() > 40.0 {
             let text = p.layout_no_wrap(name.chars().take(24).collect(), FontId::proportional(11.5), Color32::WHITE);
             let at = Align2::LEFT_TOP.anchor_size(pos2(b.left() + 12.0, b.top() + 8.0), text.size());
-            p.rect_filled(at.expand2(vec2(5.0, 2.0)), 2, theme::KEEP);
+            p.rect_filled(at.expand2(vec2(8.0, 4.0)), theme::RADIUS, theme::KEEP);
             p.galley(at.min, text, Color32::WHITE);
         }
     }
@@ -339,7 +339,7 @@ fn place_button(ui: &mut Ui, place: [f32; 4], help: &str) -> egui::Response {
 
 fn layer_options(ui: &mut Ui, l: &mut Layer, i: usize, last: usize) -> Option<Order> {
     let mut order = None;
-    egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 0, top: 2, bottom: 6 }).show(ui, |ui| {
+    egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 0, top: 4, bottom: 8 }).show(ui, |ui| {
         if let LayerKind::Text { text, color } = &mut l.kind {
             ui.horizontal(|ui| {
                 let color_width = 44.0 + ui.spacing().item_spacing.x;
@@ -348,7 +348,7 @@ fn layer_options(ui: &mut Ui, l: &mut Layer, i: usize, last: usize) -> Option<Or
             });
         }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
             if place_button(ui, FULL, "Plein cadre").clicked() {
                 l.rect = FULL;
             }

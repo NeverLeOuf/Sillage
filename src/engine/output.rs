@@ -290,6 +290,27 @@ impl ReplayBuffer {
         self.bytes
     }
 
+    /// Une image clé tous les `step`, après celle datée `after`, chacune avec les images qui la suivent :
+    /// certains décodeurs en attendent plusieurs avant de rendre la première.
+    pub fn glimpses(&self, after: Option<i64>, step: i64, follow: usize) -> Vec<Vec<Picture>> {
+        let mut found: Vec<Vec<Picture>> = vec![];
+        let (mut last, mut open) = (after, false);
+        for p in &self.packets {
+            let Packet::Video(p) = p else { continue };
+            if p.sample.key {
+                open = last.is_none_or(|l| p.pts >= l + step);
+                if open {
+                    last = Some(p.pts);
+                    found.push(vec![]);
+                }
+            }
+            if let Some(g) = found.last_mut().filter(|g| open && g.len() <= follow) {
+                g.push(p.clone());
+            }
+        }
+        found
+    }
+
     pub fn seconds(&self) -> f32 {
         let first = self.packets.iter().find(|p| is_key(p)).map(pts);
         let last = self.packets.back().map(pts);

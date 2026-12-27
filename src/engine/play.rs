@@ -3,13 +3,16 @@
 
 use super::api::Thumbnail;
 use super::audio::RATE;
+use super::output::Picture;
 use super::platform::play::{Aac, Frames, Speaker};
-use crate::cut::Video;
+use super::platform::sound;
+use crate::bits::Codec;
+use crate::cut::{to_stream, Video};
 use crate::hold::Hold;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -182,6 +185,116 @@ pub fn strip(path: &Path, count: usize, height: u32, mut each: impl FnMut(Thumbn
         }
     }
     Ok(())
+}
+
+/// Images confiées au décodeur après une image clé, au plus.
+pub const FOLLOW: usize = MOST as usize;
+/// Hauteur des petites images des derniers instants.
+const SMALL: u32 = 120;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Kind {
+    pub codec: Codec,
+    pub size: (u32, u32),
+    pub fps: u32,
+}
+
+/// Groupes d'images encore en mémoire, après une date et espacés d'un pas.
+pub type Past = dyn Fn(Option<i64>, i64) -> Option<(Kind, Vec<Vec<Picture>>)> + Send + Sync;
+
+/// Une image des derniers instants, et le moment où elle a été filmée.
+pub struct Glimpse {
+    pub taken: Instant,
+    pub image: Thumbnail,
+}
+
+/// Relit les derniers instants, à la demande. Tout s'arrête quand on le lâche.
+pub struct Glimpses {
+    pub ask: Sender<()>,
+    pub out: Receiver<Glimpse>,
+}
+
+impl Glimpses {
+    pub fn start(past: Arc<Past>, step: Duration, changed: impl Fn() + Send + 'static) -> Glimpses {
+        let ((ask, asked), (tx, out)) = (channel(), channel());
+        std::thread::spawn(move || {
+            let (mut eye, mut last): (Option<Eye>, _) = (None, None);
+            loop {
+                match asked.recv_timeout(Duration::from_secs(10)) {
+                    Ok(()) => while asked.try_recv().is_ok() {},
+                    // Plus personne ne regarde : la carte récupère le décodeur.
+                    Err(RecvTimeoutError::Timeout) => {
+                        eye = None;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                let Some((kind, groups)) = past(last, step.as_nanos() as i64) else { continue };
+                for g in groups {
+                    let at = g[0].pts;
+                    last = Some(at);
+                    if eye.as_ref().is_none_or(|e| e.kind != kind) {
+                        eye = match Eye::open(kind) {
+                            Ok(e) => Some(e),
+                            Err(e) => return crate::log!("frise sans images : {e}"),
+                        };
+                    }
+                    let Some(e) = &mut eye else { return };
+                    match e.see(&g) {
+                        Ok(Some(image)) => {
+                            let age = Duration::from_nanos((sound::now() - at).max(0) as u64);
+                            let taken = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                            if tx.send(Glimpse { taken, image }).is_err() {
+                                return;
+                            }
+                            changed();
+                        }
+                        Ok(None) => {}
+                        Err(e) => return crate::log!("frise sans images : {e}"),
+                    }
+                }
+            }
+        });
+        Glimpses { ask, out }
+    }
+}
+
+/// Décode une image de temps en temps, sans rouvrir le décodeur.
+struct Eye {
+    kind: Kind,
+    frames: Frames,
+    keep: Arc<Keep>,
+    turn: i64,
+}
+
+impl Eye {
+    fn open(kind: Kind) -> Res<Eye> {
+        let keep: Arc<Keep> = Arc::default();
+        let width = (SMALL * kind.size.0 / kind.size.1.max(1)).max(16) & !1;
+        let frames = Frames::open(kind.codec, kind.size, kind.fps, (width, SMALL), keep.clone())?;
+        Ok(Eye { kind, frames, keep, turn: 0 })
+    }
+
+    /// La première image du groupe. `None` si le décodeur n'a rien rendu.
+    fn see(&mut self, group: &[Picture]) -> Res<Option<Thumbnail>> {
+        self.turn += 1;
+        let base = self.turn * TURN;
+        self.keep.from.store(base, Relaxed);
+        for (i, p) in group.iter().enumerate() {
+            let headers: &[Vec<u8>] = if p.sample.key { &p.sample.headers } else { &[] };
+            self.frames.push(base + p.pts - group[0].pts, to_stream(self.kind.codec, &p.sample.data, headers))?;
+            let wait = if i + 1 == group.len() { Duration::from_millis(500) } else { Duration::from_millis(12) };
+            let limit = Instant::now() + wait;
+            while Instant::now() < limit {
+                match self.frames.next(Duration::from_millis(4))? {
+                    Next::Image(at, image) if at + 1_000_000 >= base => return Ok(Some(image)),
+                    Next::End => return Ok(None),
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Son prêt à jouer.
@@ -495,11 +608,39 @@ mod tests {
         assert_eq!(kept(60, 500_000_000), 30);
     }
 
+    /// Relit deux images clés d'une mémoire de clips, sans fichier. Décodeur logiciel, comme les autres.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn lecteur_relit_les_derniers_instants() {
+        use crate::bits::Sample;
+        use crate::engine::output::{Packet, ReplayBuffer};
+        let path = numbered(120, 960);
+        let mut v = Video::open(&path).unwrap();
+        let mut r = ReplayBuffer::new(60, u64::MAX);
+        for i in 0..v.shots.len() {
+            // `unit` rend de l'Annex B avec ses en-têtes : on refait ce que l'encodeur donnait.
+            let sample = crate::bits::to_sample(Codec::H264, &v.unit(i).unwrap());
+            let pts = nanos(v.shots[i].at) + 5_000_000_000;
+            r.push(&Packet::Video(Picture { pts, sample: Arc::new(Sample { key: v.shots[i].key, ..sample }) }));
+        }
+        let step = 4_000_000_000;
+        let kind = Kind { codec: Codec::H264, size: (640, 360), fps: 120 };
+        let mut eye = Eye::open(kind).unwrap();
+        let groups = r.glimpses(None, step, FOLLOW);
+        assert_eq!(groups.iter().map(|g| g[0].pts / 1_000_000_000).collect::<Vec<_>>(), [5, 9]);
+        for (g, n) in groups.iter().zip([0, 480]) {
+            assert!(is_number(&eye.see(g).unwrap().unwrap(), n), "image {n}");
+        }
+        assert!(r.glimpses(Some(9_000_000_000), step, FOLLOW).is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// Une vidéo dont chaque image est un gris différent : son gris dit son numéro.
     #[cfg(target_os = "linux")]
     fn numbered(fps: u32, count: usize) -> std::path::PathBuf {
         use crate::bits::{to_sample, Codec};
-        let path = std::env::temp_dir().join(format!("sillage-lecture-{}-{fps}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("sillage-lecture-{}-{fps}-{count}", std::process::id()));
         let source = format!("nullsrc=s=640x360:r={fps},geq=lum='16+mod(N*7,210)':cb=128:cr=128");
         let args = ["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", &(fps * 2).to_string(), "-bsf:v", "h264_metadata=aud=insert", "-f", "h264"].map(String::from);
         let raw = path.with_extension("h264");

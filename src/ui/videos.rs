@@ -1,6 +1,7 @@
 //! Bibliothèque : les vidéos et les clips du dossier de Sillage.
 
 use super::player::{Viewer, DISCORD_MB};
+use super::motion;
 use super::theme::{self, icon};
 use super::widgets::*;
 use super::{system, thumbs, App};
@@ -20,6 +21,9 @@ pub struct Videos {
     reading: Option<mpsc::Receiver<Vec<Video>>>,
     /// Vidéos dont la vignette vient d'être faite.
     drawn: Option<mpsc::Receiver<PathBuf>>,
+    loader: Option<Loader>,
+    /// Place à l'écran de la vignette ouverte dans le lecteur.
+    pub place: Option<Rect>,
     search: String,
     filter: Filter,
     renaming: Option<(PathBuf, String)>,
@@ -41,6 +45,29 @@ enum Filter {
     Recordings,
 }
 
+/// Lit les vignettes demandées, sans faire attendre la fenêtre.
+struct Loader {
+    ask: mpsc::Sender<PathBuf>,
+    ready: mpsc::Receiver<(PathBuf, Option<egui::ColorImage>)>,
+}
+
+impl Loader {
+    fn start(ctx: &egui::Context) -> Loader {
+        let ((ask, asked), (tx, ready)) = (mpsc::channel::<PathBuf>(), mpsc::channel());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for path in asked {
+                let image = thumbs::load(&path);
+                if tx.send((path, image)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+        Loader { ask, ready }
+    }
+}
+
 struct Video {
     path: PathBuf,
     name: String,
@@ -55,6 +82,8 @@ struct Video {
 enum Image {
     #[default]
     Unread,
+    /// En lecture sur un autre fil.
+    Asked,
     None,
     Ready(egui::TextureHandle),
 }
@@ -158,6 +187,14 @@ impl App {
         for path in v.drawn.iter().flat_map(|d| d.try_iter()) {
             v.list.iter_mut().filter(|x| x.path == path).for_each(|x| x.image = Image::Unread);
         }
+        // Trois par image dessinée au plus : envoyer une vignette à la carte prend aussi du temps.
+        let loader = v.loader.get_or_insert_with(|| Loader::start(ctx));
+        for (path, image) in loader.ready.try_iter().take(3) {
+            if let Some(x) = v.list.iter_mut().find(|x| x.path == path) {
+                x.image = image.map_or(Image::None, |i| Image::Ready(ctx.load_texture(&x.name, i, egui::TextureOptions::LINEAR)));
+            }
+            ctx.request_repaint();
+        }
         if v.reading.is_none() && v.read_for.as_ref() != Some(&now) {
             v.read_for = Some(now);
             let (tx, rx) = mpsc::channel();
@@ -187,14 +224,38 @@ impl App {
     pub fn videos_tab(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.load_videos(&ctx);
-        if self.videos.open.is_some() {
-            return self.viewer(ui);
+        self.share_line(ui);
+        let full = ui.available_rect_before_wrap();
+        // La liste reste dessous tant que l'image voyage : la vignette retrouve sa place exacte.
+        let grown = self.videos.open.as_mut().map(|v| v.grow(&ctx));
+        if grown.is_none_or(|t| t < 1.0) {
+            self.videos.place = None;
+            // Une page s'efface avant que l'autre n'arrive : leurs textes ne se mélangent pas.
+            let under = 1.0 - motion::part(grown.unwrap_or(0.0), 0.0, 0.5);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
+                ui.multiply_opacity(under);
+                self.library(ui, &ctx);
+            });
         }
+        if let Some(t) = grown {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| self.viewer(ui, motion::part(t, 0.5, 1.0)));
+        }
+    }
+
+    pub fn watch(&mut self, ctx: &egui::Context, path: PathBuf, name: String) {
+        let still = self.videos.list.iter().find(|v| v.path == path).and_then(|v| match &v.image {
+            Image::Ready(t) => Some(t.clone()),
+            _ => None,
+        });
+        self.videos.open = Some(Viewer::open(ctx, path, name, self.prefs.volume, still));
+    }
+
+    fn library(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let tool = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 0));
         egui::Panel::top("outils").exact_size(48.0).show_separator_line(false).frame(tool).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let all = [(Filter::All, "Tout"), (Filter::Clips, "Clips"), (Filter::Recordings, "Enregistrements")];
-                segments(ui, &mut self.videos.filter, &all);
+                segments(ui, &mut self.videos.filter, &all, None);
                 ui.add(egui::TextEdit::singleline(&mut self.videos.search).hint_text(with_icon(icon::SEARCH, "Rechercher")).desired_width(220.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button(with_icon(icon::FOLDER, "Ouvrir le dossier")).clicked() {
@@ -208,7 +269,6 @@ impl App {
                 });
             });
         });
-        self.share_line(ui);
         if let Some(e) = self.videos.error.clone() {
             let closed = egui::Panel::top("erreur").frame(egui::Frame::new()).show(ui, |ui| banner(ui, icon::WARNING, theme::AMBER, &e)).inner;
             if closed {
@@ -234,11 +294,14 @@ impl App {
                 };
                 return centered(ui.painter(), ui.max_rect(), text, theme::DIM);
             }
-            let (margin, space) = (16.0, 14.0);
+            let (margin, space) = (16.0, 16.0);
             let width = ui.available_width() - 2.0 * margin - 8.0;
             let columns = ((width + space) / (230.0 + space)).floor().max(1.0) as usize;
             let card = (width - space * (columns - 1) as f32) / columns as f32;
             let height = card * 9.0 / 16.0 + 48.0;
+            let come = motion::enter(ctx, egui::Id::unique("filtre").with(v.filter as u8), motion::STANDARD);
+            ui.multiply_opacity(egui::lerp(0.4..=1.0, come));
+            let open = v.open.as_ref().map(|o| o.path().to_path_buf());
             // Seules les lignes visibles sont dessinées : la liste peut être très longue.
             ui.spacing_mut().item_spacing.y = space;
             egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, height, shown.len().div_ceil(columns), |ui, rows| {
@@ -247,7 +310,12 @@ impl App {
                         ui.spacing_mut().item_spacing.x = space;
                         ui.add_space(margin);
                         for &i in shown.iter().skip(row * columns).take(columns) {
-                            act = show_card(ui, &mut v.list[i], vec2(card, height), can_share).or(act.take());
+                            let away = open.as_ref() == Some(&v.list[i].path);
+                            let (picture, did) = show_card(ui, &mut v.list[i], vec2(card, height), can_share, away, v.loader.as_ref());
+                            if away {
+                                v.place = picture;
+                            }
+                            act = did.or(act.take());
                         }
                     });
                 }
@@ -258,12 +326,12 @@ impl App {
             Some(Act::Reveal(p)) => system::reveal(&p),
             Some(Act::Rename(p, n)) => self.videos.renaming = Some((p, n)),
             Some(Act::Delete(p)) => self.videos.deleting = Some(p),
-            Some(Act::Watch(p, name)) => self.videos.open = Some(Viewer::open(&ctx, p, name, self.prefs.volume)),
+            Some(Act::Watch(p, name)) => self.watch(ctx, p, name),
             Some(Act::Share(path, end)) => self.send(Command::Share { path, start: 0.0, end, max_mb: DISCORD_MB }),
             None => {}
         }
-        self.rename_box(&ctx);
-        self.delete_box(&ctx);
+        self.rename_box(ctx);
+        self.delete_box(ctx);
     }
 
     fn rename_box(&mut self, ctx: &egui::Context) {
@@ -327,49 +395,50 @@ impl App {
     }
 }
 
-fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2, can_share: bool) -> Option<Act> {
+/// `away` : l'image est dans le lecteur, sa place reste vide. Rend la place de l'image, et l'action choisie.
+fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2, can_share: bool, away: bool, loader: Option<&Loader>) -> (Option<Rect>, Option<Act>) {
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     if !ui.is_rect_visible(rect) {
-        return None;
+        return (None, None);
     }
-    if let Image::Unread = v.image {
-        v.image = match thumbs::load(&v.path) {
-            Some(i) => Image::Ready(ui.ctx().load_texture(&v.name, i, egui::TextureOptions::LINEAR)),
-            None => Image::None,
-        };
+    if let (Image::Unread, Some(l)) = (&v.image, loader) {
+        let _ = l.ask.send(v.path.clone());
+        v.image = Image::Asked;
     }
     let name = v.name.clone();
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     let hover = r.hovered() || r.has_focus() || r.context_menu_opened();
     let picture = Rect::from_min_size(rect.min, vec2(size.x, size.x * 9.0 / 16.0));
     let p = ui.painter_at(rect);
-    p.rect_filled(picture, 3, theme::FIELD);
+    p.rect_filled(picture, theme::CARD, theme::FIELD);
     match &v.image {
+        _ if away => {}
         Image::Ready(t) => {
             let ratio = t.aspect_ratio();
             let fit = if ratio > 16.0 / 9.0 { vec2(picture.width(), picture.width() / ratio) } else { vec2(picture.height() * ratio, picture.height()) };
-            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            p.image(t.id(), Rect::from_center_size(picture.center(), fit), uv, Color32::WHITE);
+            super::trail::cover(&p, t, Rect::from_center_size(picture.center(), fit), theme::CARD);
         }
-        _ => {
+        Image::Unread | Image::Asked => {}
+        Image::None => {
             p.text(picture.center(), egui::Align2::CENTER_CENTER, icon::FILM, egui::FontId::proportional(28.0), theme::EDGE);
         }
     }
-    if hover {
-        p.rect_stroke(picture, 3, Stroke::new(1.0, theme::DIM), StrokeKind::Inside);
-        p.circle_filled(picture.center(), 18.0, Color32::from_black_alpha(170));
-        p.text(picture.center(), egui::Align2::CENTER_CENTER, icon::PLAY, egui::FontId::new(18.0, theme::bold()), Color32::WHITE);
+    let near = lit(ui, r.id, hover && !away);
+    if near > 0.0 {
+        p.rect_stroke(picture, theme::CARD, Stroke::new(1.0, theme::DIM.gamma_multiply(near)), StrokeKind::Inside);
+        p.circle_filled(picture.center(), 20.0, Color32::from_black_alpha(170).gamma_multiply(near));
+        p.text(picture.center(), egui::Align2::CENTER_CENTER, icon::PLAY, egui::FontId::new(18.0, theme::bold()), Color32::WHITE.gamma_multiply(near));
     }
-    if let Some(s) = v.seconds {
+    if let Some(s) = v.seconds.filter(|_| !away) {
         let text = p.layout_no_wrap(clock(s.round() as u64), egui::FontId::proportional(11.5), Color32::WHITE);
-        let at = picture.right_bottom() - text.size() - vec2(9.0, 6.0);
-        p.rect_filled(Rect::from_min_size(at, text.size()).expand2(vec2(4.0, 1.0)), 2, Color32::from_black_alpha(180));
+        let at = picture.right_bottom() - text.size() - vec2(16.0, 12.0);
+        p.rect_filled(Rect::from_min_size(at, text.size()).expand2(vec2(8.0, 4.0)), theme::ROUND, Color32::from_black_alpha(180));
         p.galley(at, text, Color32::WHITE);
     }
     let mut act = None;
-    let below = Rect::from_min_max(picture.left_bottom() + vec2(0.0, 4.0), rect.max);
+    let below = Rect::from_min_max(picture.left_bottom() + vec2(0.0, 8.0), rect.max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(below), |ui| {
-        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             // Les commandes gardent leur place, pour que le titre ne bouge pas au survol.
             let color = if hover || ui.rect_contains_pointer(rect) { theme::DIM } else { theme::EDGE };
@@ -416,7 +485,7 @@ fn show_card(ui: &mut Ui, v: &mut Video, size: egui::Vec2, can_share: bool) -> O
     if r.clicked() {
         act = Some(Act::Watch(v.path.clone(), v.name.clone()));
     }
-    act
+    (Some(picture), act)
 }
 
 #[cfg(test)]

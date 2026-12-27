@@ -23,10 +23,16 @@ pub const ACCENT: Color32 = Color32::from_rgb(0x5b, 0xc4, 0xf5);
 pub const KEEP: Color32 = Color32::from_rgb(0x14, 0x6c, 0x99);
 pub const KEEP_HOVER: Color32 = Color32::from_rgb(0x1b, 0x80, 0xb3);
 pub const KEPT: Color32 = Color32::from_rgb(0x10, 0x35, 0x4a);
+/// Niveau d'un son.
+pub const METER: Color32 = Color32::from_rgb(0x6d, 0x77, 0x87);
 pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xb8, 0x3f);
 pub const GREEN: Color32 = Color32::from_rgb(0x3f, 0xc0, 0x7a);
 
-pub const RADIUS: CornerRadius = CornerRadius::same(6);
+/// Trois rayons, et `ROUND` pour les pilules. Les écarts sont toujours 4, 8, 12, 16, 24, 32 ou 48.
+pub const RADIUS: CornerRadius = CornerRadius::same(8);
+pub const CARD: CornerRadius = CornerRadius::same(12);
+pub const MODAL: CornerRadius = CornerRadius::same(16);
+pub const ROUND: CornerRadius = CornerRadius::same(255);
 
 /// Pictogrammes Phosphor. La police grasse les affiche pleins quand ils existent.
 pub mod icon {
@@ -49,7 +55,6 @@ pub mod icon {
     pub const IMAGE: &str = "\u{E2CA}";
     pub const TEXT: &str = "\u{E48A}";
     pub const CUT: &str = "\u{EAE0}";
-    pub const STOP: &str = "\u{E46C}";
     pub const RECORD: &str = "\u{E3EE}";
     pub const TRASH: &str = "\u{E4A6}";
     pub const PENCIL: &str = "\u{E3B4}";
@@ -65,10 +70,6 @@ pub mod icon {
     pub const CLIP: &str = "\u{E1A0}";
     pub const LINK: &str = "\u{E5DE}";
     pub const COPY: &str = "\u{E1CA}";
-    pub const LIGHTNING: &str = "\u{E2DE}";
-    pub const SCALES: &str = "\u{E750}";
-    pub const CLAPPER: &str = "\u{E8C2}";
-    pub const SLIDERS: &str = "\u{E434}";
     pub const GEAR: &str = "\u{E272}";
     pub const LEFT: &str = "\u{E138}";
     pub const RIGHT: &str = "\u{E13A}";
@@ -106,23 +107,23 @@ pub fn apply(ctx: &egui::Context) {
             (TextStyle::Monospace, FontId::monospace(12.0)),
         ]
         .into();
-        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(10.0, 4.0);
+        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 4.0);
         s.spacing.interact_size.y = 28.0;
         s.spacing.icon_spacing = 8.0;
         s.spacing.menu_margin = Margin::same(4);
-        s.spacing.slider_rail_height = 5.0;
+        s.spacing.slider_rail_height = 4.0;
         s.spacing.combo_width = 60.0;
         s.interaction.selectable_labels = false;
         s.interaction.tooltip_delay = 0.4;
-        s.animation_time = 0.08;
+        s.animation_time = super::motion::MICRO;
 
         let v = &mut s.visuals;
         v.panel_fill = BG;
         v.window_fill = SIDE;
         v.window_stroke = Stroke::new(1.0, EDGE);
-        v.window_corner_radius = CornerRadius::same(10);
-        v.menu_corner_radius = CornerRadius::same(8);
+        v.window_corner_radius = MODAL;
+        v.menu_corner_radius = CARD;
         v.extreme_bg_color = FIELD;
         v.faint_bg_color = SIDE;
         v.weak_text_color = Some(DIM);

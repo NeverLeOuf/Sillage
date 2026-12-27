@@ -23,6 +23,7 @@ use crate::hold::Hold;
 use api::{Command, PreviewFrame, State, Thumbnail};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use self::core::Msg;
 
@@ -33,6 +34,8 @@ pub struct Engine {
     state: Arc<Mutex<State>>,
     preview: Arc<Mutex<Option<Arc<PreviewFrame>>>>,
     last_image: Arc<Mutex<Option<Arc<Thumbnail>>>>,
+    /// Images encore en mémoire. `None` : moteur simulé.
+    past: Option<Arc<play::Past>>,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -65,6 +68,15 @@ impl Engine {
     /// prête quand `State::last_recording` ou `State::last_clip` change.
     pub fn last_image(&self) -> Option<Arc<Thumbnail>> {
         self.last_image.hold().clone()
+    }
+
+    /// Petites images des derniers instants, une tous les `step` au moins, décodées sur un autre fil et
+    /// seulement quand on les demande. Rien ne se passe pendant le jeu.
+    pub fn glimpses(&self, step: Duration, changed: impl Fn() + Send + 'static) -> play::Glimpses {
+        match &self.past {
+            Some(p) => play::Glimpses::start(p.clone(), step, changed),
+            None => fake::glimpses(step, changed),
+        }
     }
 
     /// À appeler avant de quitter le programme : attend que les vidéos soient terminées.

@@ -1,5 +1,6 @@
 //! Lecteur de l'écran Vidéos : on regarde, on choisit un passage sur la frise, et on le garde ou on l'allège.
 
+use super::motion;
 use super::theme::{self, icon};
 use super::widgets::*;
 use super::{capitalize, system, App};
@@ -48,6 +49,11 @@ pub struct Viewer {
     asked: Option<f64>,
     /// Ce que donnerait la version légère, et le passage pour lequel on l'a calculé.
     forecast: Option<([f32; 2], Result<Plan, String>)>,
+    /// Ouvert, ou sur le chemin du retour vers sa vignette.
+    open: bool,
+    grown: f32,
+    /// Sa vignette, en attendant la première image.
+    still: Option<egui::TextureHandle>,
     /// Volume remis en rouvrant le son.
     muted: Option<f32>,
 }
@@ -57,7 +63,7 @@ fn color_image(t: &Thumbnail) -> egui::ColorImage {
 }
 
 impl Viewer {
-    pub fn open(ctx: &egui::Context, path: PathBuf, name: String, volume: f32) -> Viewer {
+    pub fn open(ctx: &egui::Context, path: PathBuf, name: String, volume: f32, still: Option<egui::TextureHandle>) -> Viewer {
         let c = ctx.clone();
         // Plus grand que la fenêtre, le surplus serait décodé puis jeté.
         let wide = ctx.content_rect().width() * ctx.pixels_per_point() > 1500.0;
@@ -91,8 +97,21 @@ impl Viewer {
             held: None,
             asked: None,
             forecast: None,
+            open: true,
+            grown: 0.0,
+            still,
             muted: None,
         }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 0 : à la place de la vignette. 1 : toute la page.
+    pub fn grow(&mut self, ctx: &egui::Context) -> f32 {
+        self.grown = motion::glide_from(ctx, egui::Id::unique("lecteur").with(&self.path), self.grown, self.open as u8 as f32, motion::LARGE);
+        self.grown
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
@@ -191,15 +210,32 @@ impl Viewer {
         pressed(Key::Escape)
     }
 
-    fn screen(&mut self, ui: &mut Ui) {
+    /// `from` : la vignette d'où vient l'image, et où elle retourne.
+    fn screen(&mut self, ui: &mut Ui, from: Option<Rect>) {
         let area = ui.max_rect();
         let p = ui.painter();
         p.rect_filled(area, 0, Color32::BLACK);
-        if let Some(t) = &self.picture {
+        let fit = |size: egui::Vec2, area: Rect| Rect::from_center_size(area.center(), size * (area.width() / size.x).min(area.height() / size.y));
+        if let Some(t) = self.picture.as_ref().or(self.still.as_ref()) {
             let size = t.resolution_vec2();
-            let fit = size * (area.width() / size.x).min(area.height() / size.y);
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            p.image(t.id(), Rect::from_center_size(area.center(), fit), uv, Color32::WHITE);
+            let mut p = p.clone();
+            let mut from = from.map(|r| fit(size, r));
+            match from {
+                // C'est la même image d'un bout à l'autre : elle ne s'efface pas, et passe par-dessus la page.
+                Some(_) => p.set_opacity(1.0),
+                None => from = Some(fit(size, area.scale_from_center(0.9))),
+            }
+            if self.grown < 1.0 {
+                p.set_clip_rect(ui.ctx().content_rect());
+            }
+            let place = motion::between(from.unwrap_or(area), fit(size, area), self.grown);
+            super::trail::cover(&p, t, place, egui::lerp(12.0..=0.0, self.grown));
+        }
+        if self.grown < 1.0 {
+            // Un clic pendant le voyage change d'avis.
+            let r = ui.interact(area, ui.scope_id().with("voyage"), Sense::click());
+            self.open |= r.clicked();
+            return;
         }
         if let Some(e) = &self.status.error {
             let text = capitalize(e);
@@ -215,7 +251,10 @@ impl Viewer {
             return;
         }
         if self.picture.is_none() {
-            return centered(p, area, "Ouverture…", theme::DIM);
+            if self.still.is_none() {
+                centered(p, area, "Ouverture…", theme::DIM);
+            }
+            return;
         }
         let r = ui.interact(area, ui.scope_id().with("image"), Sense::click());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Lire ou mettre en pause"));
@@ -223,7 +262,7 @@ impl Viewer {
             self.toggle();
         }
         if !self.status.playing && self.held.is_none() && r.hovered() {
-            p.circle_filled(area.center(), 30.0, Color32::from_black_alpha(150));
+            p.circle_filled(area.center(), 32.0, Color32::from_black_alpha(150));
             p.text(area.center(), egui::Align2::CENTER_CENTER, icon::PLAY, egui::FontId::new(28.0, theme::bold()), Color32::WHITE);
         }
     }
@@ -241,7 +280,7 @@ impl Viewer {
             if icon_button(ui, icon::RIGHT, theme::TEXT, "Image suivante (flèche droite)").clicked() {
                 self.step(1);
             }
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.label(title(precise(self.at())));
             ui.label(dim(format!("/ {}", clock(self.length().round() as u64))));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -261,10 +300,10 @@ impl Viewer {
     }
 
     fn timeline(&mut self, ui: &mut Ui) {
-        let (outer, r) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click_and_drag());
+        let (outer, r) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click_and_drag());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Frise de la vidéo"));
         // De la place aux bords pour les poignées.
-        let rect = outer.shrink2(vec2(8.0, 3.0));
+        let rect = outer.shrink2(vec2(8.0, 4.0));
         let length = self.length().max(0.001);
         let x = |t: f32| rect.left() + rect.width() * (t / length).clamp(0.0, 1.0);
         let time = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) * length;
@@ -325,7 +364,7 @@ impl Viewer {
             for (at, which) in [(start - 4.0, Held::Start), (end + 4.0, Held::End)] {
                 let on = self.held.or(hover) == Some(which);
                 let handle = Rect::from_center_size(pos2(at, rect.center().y), vec2(8.0, rect.height()));
-                p.rect_filled(handle, 3, if on { Color32::WHITE } else { theme::ACCENT });
+                p.rect_filled(handle, 4, if on { Color32::WHITE } else { theme::ACCENT });
                 p.rect_filled(Rect::from_center_size(handle.center(), vec2(2.0, 16.0)), 1, theme::BAR);
             }
             let at = x(self.at() as f32);
@@ -411,13 +450,16 @@ impl App {
         });
     }
 
-    pub fn viewer(&mut self, ui: &mut Ui) {
-        self.share_line(ui);
+    /// `t` : opacité de la page, autour de l'image.
+    pub fn viewer(&mut self, ui: &mut Ui, t: f32) {
+        // Rien ne doit atteindre la liste, encore visible dessous.
+        ui.interact(ui.max_rect(), ui.scope_id().with("fond"), Sense::click_and_drag());
+        ui.multiply_opacity(t);
         let Some(mut v) = self.videos.open.take() else { return };
         v.receive(ui.ctx());
-        let mut close = v.keys(ui);
-        let bar = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(12, 0));
-        egui::Panel::top("titre du lecteur").exact_size(44.0).show_separator_line(false).frame(bar).show(ui, |ui| {
+        let mut close = v.open && v.keys(ui);
+        let bar = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(16, 0));
+        egui::Panel::top("titre du lecteur").exact_size(48.0).show_separator_line(false).frame(bar).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 close |= ui.button(with_icon(icon::LEFT, "Vidéos")).on_hover_text("Revenir à la liste (Échap)").clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -434,7 +476,7 @@ impl App {
                 });
             });
         });
-        let below = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 12, right: 12, top: 6, bottom: 10 });
+        let below = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 12 });
         egui::Panel::bottom("commandes du lecteur").show_separator_line(false).frame(below).show(ui, |ui| {
             let before = self.prefs.volume;
             v.controls(ui, &mut self.prefs.volume);
@@ -442,11 +484,15 @@ impl App {
                 v.player.set_volume(self.prefs.volume);
             }
             v.timeline(ui);
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             self.passage(ui, &mut v);
         });
-        egui::CentralPanel::no_frame().show(ui, |ui| v.screen(ui));
-        if !close {
+        egui::CentralPanel::no_frame().show(ui, |ui| v.screen(ui, self.videos.place));
+        if close {
+            v.open = false;
+            v.player.pause();
+        }
+        if v.open || v.grown > 0.0 {
             self.videos.open = Some(v);
         }
     }
@@ -478,7 +524,7 @@ impl App {
                 let plan = v.plan();
                 let free = ready && self.state.share.is_none();
                 let ok = free && matches!(plan, Some(Ok(_)));
-                let light = ui.add_enabled_ui(ok, |ui| strong(ui, with_icon(icon::DISCORD, "Version pour Discord"), theme::KEEP, theme::KEEP_HOVER, vec2(180.0, 30.0))).inner;
+                let light = ui.add_enabled_ui(ok, |ui| strong(ui, with_icon(icon::DISCORD, "Version pour Discord"), theme::KEEP, theme::KEEP_HOVER, vec2(184.0, 32.0))).inner;
                 let light = match &plan {
                     Some(Err(e)) => light.on_disabled_hover_text(capitalize(e)),
                     _ => light.on_hover_text("Un nouveau fichier de moins de 10 Mo, à glisser dans Discord. L'original reste."),
@@ -486,7 +532,7 @@ impl App {
                 if light.clicked() {
                     self.send(Command::Share { path: v.path.clone(), start: v.keep[0], end: v.keep[1], max_mb: DISCORD_MB });
                 }
-                let cut = ui.add_enabled_ui(ready && !whole && !self.state.exporting, |ui| ui.add(wide_button(with_icon(icon::CUT, "Garder ce passage"), vec2(160.0, 30.0)))).inner;
+                let cut = ui.add_enabled_ui(ready && !whole && !self.state.exporting, |ui| wide(ui, with_icon(icon::CUT, "Garder ce passage"), vec2(160.0, 32.0))).inner;
                 let cut = cut
                     .on_hover_text("Sans perte de qualité, dans un nouveau fichier. L'original reste. Le début peut reculer de 2 secondes au plus.")
                     .on_disabled_hover_text("Tirez une poignée bleue de la frise pour choisir un passage.");
