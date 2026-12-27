@@ -151,7 +151,8 @@ impl Aac {
 
     /// Retard propre au décodeur, en échantillons. Vérifié par `lecteur_joue_le_son_au_bon_moment`.
     pub fn delay(&self) -> i64 {
-        0
+        // Il garde toujours un bloc d'avance.
+        1024
     }
 
     /// À appeler avant de reprendre ailleurs.

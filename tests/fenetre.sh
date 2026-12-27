@@ -10,7 +10,11 @@ s() { import -window root /tmp/u$1.png; }
 c() { xdotool mousemove $1 $2; sleep 0.3; xdotool click 1; }
 xdotool windowfocus "$(xdotool search --name '^Sillage$' | tail -1)"
 c 390 380; sleep 4; s 1
+# L'alerte « image copiée » décale tout : on la ferme.
+c 1167 19; sleep 1
 c 1040 90; sleep 1; c 1047 34; sleep 4; s 2; c 1000 34; sleep 2
 c 38 90; sleep 2; s 3
+# Le lecteur, sur la vidéo tout juste enregistrée.
+c 210 120; sleep 2; xdotool key space; sleep 1; s 4
 ps -o rss,pcpu,etimes -p $P
 kill $P; sleep 1; kill $X
