@@ -58,7 +58,7 @@ Lancez le test du PC dans les réglages, puis copiez son résultat dans une [iss
 
 ```sh
 tests/flux.sh && cargo test                                          # demande ffmpeg
-CAMERA=jpeg dbus-run-session tests/moteur.sh tests/fenetre.sh        # vraie fenêtre sur un PC simulé
+dbus-run-session tests/moteur.sh tests/fenetre.sh        # vraie fenêtre sur un PC simulé
 ./release.sh sortie                                                  # AppImage et programme Windows
 ```
 
