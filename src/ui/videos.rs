@@ -85,7 +85,7 @@ fn duration(path: &Path) -> Option<f64> {
                 f.read_exact(&mut b).ok()?;
                 let n = |i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as u64;
                 let (scale, length) = if b[0] == 1 { (n(20), n(24) << 32 | n(28)) } else { (n(12), n(16)) };
-                return (scale > 0).then(|| length as f64 / scale as f64);
+                return (scale > 0).then_some(length as f64 / scale as f64);
             }
             _ => at += size,
         }

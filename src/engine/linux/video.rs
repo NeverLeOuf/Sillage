@@ -56,13 +56,15 @@ pub(super) fn fake() -> bool {
 pub struct Gpu {
     /// Exemple : renderD128
     pub node: String,
+    /// Quick Sync passe par la même interface (VA-API). Jamais essayé sur une vraie puce Intel.
+    intel: bool,
 }
 
 impl Gpu {
     /// Le 7800X3D contient aussi une petite carte AMD : on prend celle qui a le plus de mémoire.
     pub fn find() -> Res<Gpu> {
         if fake() {
-            return Ok(Gpu { node: "faux".into() });
+            return Ok(Gpu { node: "faux".into(), intel: false });
         }
         let read = |p: String| std::fs::read_to_string(p).unwrap_or_default().trim().to_string();
         std::fs::read_dir("/sys/class/drm")
@@ -70,14 +72,21 @@ impl Gpu {
             .flatten()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("renderD") && read(format!("/sys/class/drm/{n}/device/vendor")) == "0x1002")
-            .max_by_key(|n| read(format!("/sys/class/drm/{n}/device/mem_info_vram_total")).parse::<u64>().unwrap_or(0))
-            .map(|node| Gpu { node })
-            .ok_or_else(|| "aucune carte AMD trouvée".into())
+            .filter(|n| n.starts_with("renderD"))
+            .filter_map(|node| match read(format!("/sys/class/drm/{node}/device/vendor")).as_str() {
+                "0x1002" => Some(Gpu { node, intel: false }),
+                "0x8086" => Some(Gpu { node, intel: true }),
+                _ => None,
+            })
+            .max_by_key(|g| (!g.intel, read(format!("/sys/class/drm/{}/device/mem_info_vram_total", g.node)).parse::<u64>().unwrap_or(0)))
+            .ok_or_else(|| "aucune carte AMD ou Intel trouvée".into())
     }
 
     /// Nom commercial, lu dans la liste fournie avec libdrm.
     pub fn name(&self) -> String {
+        if self.intel {
+            return "Carte Intel (Quick Sync, expérimental)".into();
+        }
         let read = |f: &str| std::fs::read_to_string(format!("/sys/class/drm/{}/device/{f}", self.node)).unwrap_or_default();
         let hex = |f: &str| read(f).trim().trim_start_matches("0x").to_uppercase();
         let (id, rev) = (hex("device"), hex("revision"));
@@ -99,6 +108,11 @@ impl Gpu {
             };
             return gst::ElementFactory::find(e);
         }
+        // Les puces Intel récentes n'ont plus que l'encodeur basse consommation, sous un autre nom.
+        self.exact(kind).or_else(|| self.exact(&format!("{}lpenc", kind.strip_suffix("enc")?)))
+    }
+
+    fn exact(&self, kind: &str) -> Option<gst::ElementFactory> {
         if let Some(f) = gst::ElementFactory::find(&format!("va{}{kind}", self.node)) {
             return Some(f);
         }

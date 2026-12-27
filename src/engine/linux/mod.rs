@@ -108,7 +108,7 @@ pub fn describe(mut line: impl FnMut(String)) {
         line(String::from_utf8_lossy(&p.stdout).trim().replace('\n', ", "));
     }
     if let Ok(g) = video::Gpu::find() {
-        line(format!("Carte AMD, {}", g.node));
+        line(format!("{}, {}", g.name(), g.node));
     }
 }
 
