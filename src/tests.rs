@@ -442,3 +442,12 @@ fn odd_rates_do_not_drift() {
     let length = u64::from_be_bytes(file[at + 24..at + 32].try_into().unwrap());
     assert_eq!(length, 3600 * scale);
 }
+
+/// L'aperçu ne demande que des images RVB d'un seul plan.
+#[cfg(target_os = "linux")]
+#[test]
+fn preview_formats() {
+    use crate::engine::platform::share::readable;
+    let all = ["NV12:0x0100000000000002", "XR24", "AR24:0x0200000000801b04", "XR24:0x020000000086b704", "R8  :0x0"];
+    assert_eq!(readable(all.iter().map(|s| s.to_string())), ["XR24", "AR24:0x0200000000801b04"]);
+}

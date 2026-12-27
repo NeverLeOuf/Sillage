@@ -32,7 +32,8 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 pipewire = "0.10.1"
 gstreamer = "0.25.4"
 gstreamer-app = "0.25.2"
-gstreamer-video = "0.25.4"
+gstreamer-allocators = "0.25"
+gstreamer-video = { version = "0.25.4", features = ["v1_24"] }
 ksni = { version = "0.4", features = ["blocking"] }
 zbus = { version = "6.8", default-features = false, features = ["proxy", "tokio"] }
 futures-util = { version = "0.3.34", default-features = false }

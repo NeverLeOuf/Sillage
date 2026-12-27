@@ -7,6 +7,7 @@ use crate::hold::Hold;
 use super::portal::Portal;
 use crate::bits::{to_sample, Codec};
 use crate::engine::output::Picture;
+use super::share;
 use crate::engine::api::{Preview, PreviewFrame, PreviewImage, Thumbnail};
 use crate::engine::scene::{Content, Stage, MAX_LAYERS};
 use crate::engine::video::{output_size, copy, shrink, EncoderSpec, Info, Rate, Shape};
@@ -474,8 +475,11 @@ impl Capture {
         self.attach(chain, enc, failed).ok_or_else(missing)
     }
 
-    /// Petites images pour la fenêtre. La carte les réduit avant de les donner au processeur.
-    pub fn add_preview(&self, (w, h): (u32, u32), want: Preview, frame: impl Fn(PreviewFrame) + Send + Sync + 'static) -> Res<Branch> {
+    /// Petites images pour la fenêtre, réduites par la carte. Avec `want.gpu`, elles y restent ; sinon le processeur les lit.
+    /// `failed` n'est appelée que si l'aperçu tombe en marche.
+    pub fn add_preview(
+        &self, (w, h): (u32, u32), want: Preview, frame: impl Fn(PreviewFrame) + Send + Sync + 'static, failed: impl Fn(String) + Send + Sync + 'static,
+    ) -> Res<Branch> {
         let queue = make("queue")?;
         queue.set_property("max-size-buffers", 1u32);
         queue.set_property_from_str("leaky", "downstream");
@@ -483,10 +487,24 @@ impl Capture {
         rate.set_property("drop-only", true);
         rate.set_property("max-rate", want.fps as i32);
         let post = self.gpu.factory("postproc").and_then(|f| f.create().build().ok()).ok_or("aperçu indisponible")?;
-        let small = caps(&format!("video/x-raw,width={w},height={h}"))?;
-        let rgba: gst::Caps = "video/x-raw,format=RGBA".parse().map_err(|_| "aperçu indisponible")?;
+        let main = rate.clone();
+        let mut chain = vec![queue, rate, post.clone()];
+        let kept: gst::Caps = if want.gpu {
+            let formats = share::readable(drm_formats(&post).into_iter());
+            if formats.is_empty() {
+                return Err("la carte ne partage pas ses images avec la fenêtre".into());
+            }
+            let mut c = gst::Caps::builder("video/x-raw").features(["memory:DMABuf"]).field("format", "DMA_DRM");
+            c = c.field("drm-format", gst::List::new(formats)).field("width", w as i32).field("height", h as i32);
+            c.build()
+        } else {
+            chain.extend([caps(&format!("video/x-raw,width={w},height={h}"))?, make("videoconvertscale")?]);
+            "video/x-raw,format=RGBA".parse().map_err(|_| "aperçu indisponible")?
+        };
+        let failed = Arc::new(failed);
+        let refused = failed.clone();
         let sink = gst_app::AppSink::builder()
-            .caps(&rgba)
+            .caps(&kept)
             .sync(false)
             .max_buffers(1)
             .drop(true)
@@ -494,7 +512,13 @@ impl Capture {
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |s| {
                         let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        if let Some(t) = pixels(&sample, copy) {
+                        if want.gpu {
+                            let Some((width, height, shared)) = share::Shared::new(&sample) else {
+                                refused("image partagée illisible".into());
+                                return Err(gst::FlowError::Eos);
+                            };
+                            frame(PreviewFrame { width, height, image: PreviewImage::Gpu(shared) });
+                        } else if let Some(t) = pixels(&sample, copy) {
                             frame(PreviewFrame { width: t.width, height: t.height, image: PreviewImage::Cpu(Arc::new(t)) });
                         }
                         Ok(gst::FlowSuccess::Ok)
@@ -502,8 +526,10 @@ impl Capture {
                     .build(),
             )
             .build();
-        let main = rate.clone();
-        self.attach(vec![queue, rate, post, small, make("videoconvertscale")?, sink.upcast()], main, |e| crate::log_line(&format!("aperçu arrêté : {e}"))).ok_or_else(|| "aperçu indisponible".into())
+        // Une image gardée en réserve dans le pipeline retiendrait une surface de plus.
+        sink.set_property("enable-last-sample", false);
+        chain.push(sink.upcast());
+        self.attach(chain, main, move |e| failed(e)).ok_or_else(|| "aperçu indisponible".into())
     }
 
     /// Change la cadence d'un aperçu qui tourne.
@@ -596,6 +622,20 @@ pub fn describe(m: &gst::Message) -> String {
         }
         _ => "la fenêtre ou l'écran partagé a été fermé".into(),
     }
+}
+
+/// Formats que l'élément sait partager par « dma_buf », d'après le pilote.
+fn drm_formats(e: &gst::Element) -> Vec<String> {
+    let Some(caps) = e.static_pad("src").map(|p| p.query_caps(None)) else { return vec![] };
+    let mut found = vec![];
+    for s in caps.iter() {
+        if let Ok(l) = s.get::<gst::List>("drm-format") {
+            found.extend(l.iter().filter_map(|v| v.get::<String>().ok()));
+        } else if let Ok(f) = s.get::<String>("drm-format") {
+            found.push(f);
+        }
+    }
+    found
 }
 
 /// Règle l'encodeur. Les options varient selon le modèle : celles qui manquent sont ignorées.

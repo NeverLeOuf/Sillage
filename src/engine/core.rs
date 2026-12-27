@@ -56,6 +56,7 @@ pub enum Msg {
     CameraLost(String),
     /// Une nouvelle image d'aperçu est prête : il suffit de prévenir l'interface.
     Preview,
+    PreviewLost(u64, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -300,6 +301,8 @@ struct Core {
     warned: bool,
     /// Aperçu voulu par l'interface.
     watch: Option<Preview>,
+    /// La carte n'a pas su partager ses images avec la fenêtre : on ne réessaie plus.
+    no_share: bool,
     preview: Arc<Mutex<Option<Arc<PreviewFrame>>>>,
     last_image: Arc<Mutex<Option<Arc<Thumbnail>>>>,
     keys: platform::Shortcuts,
@@ -340,7 +343,7 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
         let pc = Pc { codecs: Codec::ALL.into(), height: 1080, upload: upload.as_ref().map(|u| u.kbps) };
         let mut c = Core {
             state, tx, hub: Default::default(), session: None, number: 0, source, opening: false, waiting: vec![], workers: vec![], ids: 0, pc,
-            restarted: None, warned: false, watch: None, preview, last_image, keys, talking: false, testing: false, usage: None,
+            restarted: None, warned: false, watch: None, no_share: false, preview, last_image, keys, talking: false, testing: false, usage: None,
         };
         c.edit(|s| s.upload = upload);
         let t = c.tx.clone();
@@ -738,6 +741,18 @@ impl Core {
                 }
             }
             Msg::Preview => Ok(()),
+            Msg::PreviewLost(number, why) => {
+                if self.session.as_ref().is_some_and(|s| s.number == number) {
+                    crate::log_line(&format!("aperçu arrêté : {why}"));
+                    let shared = self.session.as_ref().is_some_and(|s| s.preview_gpu);
+                    self.hide_preview();
+                    if shared && !self.no_share {
+                        self.no_share = true;
+                        self.show_preview();
+                    }
+                }
+                Ok(())
+            }
             Msg::Cameras(list) => {
                 self.edit(|s| s.cameras = list);
                 Ok(())
@@ -1075,7 +1090,7 @@ impl Core {
             if let PreviewImage::Cpu(t) = f.image {
                 let _ = send.try_send(t);
             }
-        });
+        }, |e| crate::log_line(&format!("image arrêtée : {e}")));
         Some(Grab { capture: s.capture.clone(), branch: branch.ok()?, image })
     }
 
@@ -1134,7 +1149,8 @@ impl Core {
 
     /// Montre l'aperçu s'il est demandé et possible. Il ne doit jamais empêcher d'enregistrer.
     fn show_preview(&mut self) {
-        let Some(want) = self.watch else { return };
+        let Some(mut want) = self.watch else { return };
+        want.gpu &= !self.no_share;
         if self.source.is_none() || self.edit(|s| s.busy) && !self.opening {
             return;
         }
@@ -1153,11 +1169,19 @@ impl Core {
             return s.capture.set_preview_fps(b, want.fps);
         }
         s.preview_gpu = want.gpu;
+        let (lost, number) = (self.tx.clone(), s.number);
         let size = preview_size(s.capture.info.width, s.capture.info.height);
         let r = s.capture.add_preview(size, want, move |f| {
             *slot.hold() = Some(Arc::new(f));
             let _ = tx.send(Msg::Preview);
+        }, move |e| {
+            let _ = lost.send(Msg::PreviewLost(number, e));
         });
+        if let (Err(e), true) = (&r, want.gpu) {
+            crate::log_line(&format!("aperçu lu par le processeur ({e})"));
+            self.no_share = true;
+            return self.show_preview();
+        }
         let r = r.map(|b| s.preview = Some(b));
         self.edit(|s| s.preview = r.is_ok());
         if let Err(e) = r {

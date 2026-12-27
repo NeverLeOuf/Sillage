@@ -594,7 +594,7 @@ impl Capture {
     }
 
     /// Petites images pour la fenêtre.
-    pub fn add_preview(&self, size: (u32, u32), want: Preview, frame: impl Fn(PreviewFrame) + Send + Sync + 'static) -> Res<Branch> {
+    pub fn add_preview(&self, size: (u32, u32), want: Preview, frame: impl Fn(PreviewFrame) + Send + Sync + 'static, _failed: impl Fn(String) + Send + Sync + 'static) -> Res<Branch> {
         let v = Arc::new(View { size, fps: AtomicU32::new(want.fps), gpu: want.gpu, frame: Box::new(frame) });
         self.outputs.views.hold().push(v.clone());
         Ok(Branch { lane: None, view: Some(v), reader: None })
