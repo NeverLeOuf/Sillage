@@ -7,6 +7,7 @@ pub mod check;
 pub mod core;
 mod fake;
 pub mod live;
+pub mod modes;
 pub mod output;
 pub mod scene;
 pub mod video;
@@ -51,7 +52,7 @@ impl Engine {
         self.state.lock().unwrap().clone()
     }
 
-    /// Dernière image de l'aperçu (960 pixels de large au plus, 30 par seconde). `on_change` est appelé à
+    /// Dernière image de l'aperçu (960 pixels de large au plus). `on_change` est appelé à
     /// chaque nouvelle image ; `Arc::ptr_eq` dit si elle a changé.
     pub fn preview(&self) -> Option<Arc<Thumbnail>> {
         self.preview.lock().unwrap().clone()

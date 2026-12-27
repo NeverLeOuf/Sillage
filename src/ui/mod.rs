@@ -157,7 +157,7 @@ impl Shared {
         let hidden = self.painted.lock().unwrap().is_none_or(|t| t.elapsed() > Duration::from_secs(2));
         if s.preview && hidden {
             self.paused.store(true, Ordering::Relaxed);
-            engine.send(Command::SetPreview(false));
+            engine.send(Command::SetPreview(None));
         }
         tray.update(&s);
         if let Some(c) = &*self.window.lock().unwrap() {
@@ -202,7 +202,7 @@ pub fn run(demo: bool, hidden: bool) {
         let r = window(&shared);
         *shared.window.lock().unwrap() = None;
         *shared.painted.lock().unwrap() = None;
-        engine.send(Command::SetPreview(false));
+        engine.send(Command::SetPreview(None));
         system::give_back_memory();
         if let Err(e) = r {
             crate::log!("la fenêtre n'a pas pu s'ouvrir : {e}");

@@ -17,9 +17,13 @@ pub enum Command {
     ChooseSource(SourceKind),
     /// Retient une entrée de `State::choices`. `None` : referme la liste.
     Choose(Option<u64>),
-    /// Aperçu en direct, à lire avec `Engine::preview`. À couper dès que la fenêtre n'est plus visible :
-    /// il fait tourner la capture même sans enregistrement, et coûte un peu de travail à la carte.
-    SetPreview(bool),
+    /// Aperçu en direct, à lire avec `Engine::preview`, en images par seconde (de 1 à 30). `None` : coupé.
+    /// À couper dès que la fenêtre n'est plus visible : il fait tourner la capture même sans enregistrement,
+    /// et coûte un peu de travail à la carte.
+    SetPreview(Option<u32>),
+    /// Mesure le débit d'envoi, une dizaine de secondes. Des données sans contenu partent vers un serveur
+    /// public de Cloudflare : l'interface doit le dire, et ne l'envoyer que sur un clic. Voir `State::upload`.
+    TestUpload,
     /// Enregistre les réglages. Ceux de l'image s'appliquent au prochain démarrage.
     SetSettings(Settings),
     StartRecording,
@@ -142,6 +146,23 @@ pub enum Service {
     Custom,
 }
 
+/// Réglages d'image prêts à l'emploi. Le moteur en déduit `codec`, `quality`, `max_height` et `fps` selon le PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Mode {
+    /// Le moins de travail possible pour la carte.
+    Competitive,
+    Balanced,
+    /// Pour monter et publier ensuite.
+    Quality,
+    /// Choisi à la main. Changer un des quatre réglages d'image y fait passer tout seul.
+    Custom,
+}
+
+impl Mode {
+    /// Les modes prêts à l'emploi.
+    pub const ALL: [Mode; 3] = [Mode::Competitive, Mode::Balanced, Mode::Quality];
+}
+
 /// Une disposition nommée. Tant que toutes les scènes ne montrent que le jeu en plein cadre, l'image va
 /// directement à l'encodeur ; sinon la carte assemble les calques, ce qui lui coûte un peu.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -174,6 +195,7 @@ pub enum LayerKind {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub mode: Mode,
     pub codec: Codec,
     pub quality: Quality,
     /// Débit de `Quality::Custom`, de 2 000 à 200 000.
@@ -211,12 +233,16 @@ pub struct Settings {
     pub stream_url: String,
     /// Gardée dans un fichier que seul l'utilisateur peut lire. Ne jamais l'afficher en clair.
     pub stream_key: String,
+    /// Taille, cadence et débit du stream choisis par le moteur, selon le service et le débit d'envoi mesuré.
+    /// Le résultat est dans `State::stream_plan`. Sinon : `stream_kbps`, et l'image de l'enregistrement.
+    pub stream_auto: bool,
     pub stream_kbps: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            mode: Mode::Balanced,
             codec: Codec::Av1,
             quality: Quality::High,
             record_kbps: 35_000,
@@ -237,6 +263,7 @@ impl Default for Settings {
             service: Service::Twitch,
             stream_url: String::new(),
             stream_key: String::new(),
+            stream_auto: true,
             stream_kbps: 6000,
         }
     }
@@ -246,6 +273,16 @@ impl Default for Settings {
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub settings: Settings,
+    /// Carte qui filme et encode. `None` : pas encore regardé (moins d'une seconde au lancement).
+    pub gpu: Option<Gpu>,
+    /// Ce que chaque mode donne sur ce PC. Vide tant que la carte n'est pas connue.
+    pub modes: Vec<ModeInfo>,
+    /// Dernière mesure du débit d'envoi, gardée d'un lancement à l'autre.
+    pub upload: Option<Upload>,
+    /// Ce qu'enverra le prochain stream, ou celui en cours.
+    pub stream_plan: Option<StreamPlan>,
+    /// Programme mis sur la piste voix en ce moment, par exemple « discord ». À jour quand la capture tourne.
+    pub voice_found: Option<String>,
     /// Source retenue. `None` : rien de choisi, il faut montrer le choix en premier.
     pub source: Option<Source>,
     /// L'aperçu tourne. Faux aussi s'il a été demandé mais que la capture n'a pas pu démarrer.
@@ -287,6 +324,42 @@ impl State {
     pub fn key(&self, a: Action) -> Option<&str> {
         self.keys.get(&a).map(String::as_str)
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Gpu {
+    /// Exemple : « AMD Radeon RX 7900 XTX ».
+    pub name: String,
+    /// Formats que la carte sait encoder, du meilleur au plus compatible.
+    pub codecs: Vec<Codec>,
+    /// Pourquoi rien ne peut être enregistré, s'il y a un problème.
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModeInfo {
+    pub mode: Mode,
+    pub codec: Codec,
+    pub height: u32,
+    pub fps: u32,
+    /// Estimation : la taille réelle dépend du jeu.
+    pub mb_per_hour: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Upload {
+    pub running: bool,
+    /// Débit mesuré. 0 : aucun.
+    pub kbps: u32,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamPlan {
+    pub codec: Codec,
+    pub height: u32,
+    pub fps: u32,
+    pub kbps: u32,
 }
 
 /// Ce que Sillage coûte au PC.

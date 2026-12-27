@@ -70,14 +70,14 @@ impl App {
         if want {
             if self.capture.asked.is_none() && !self.state.busy {
                 self.capture.asked = Some(Instant::now());
-                self.send(Command::SetPreview(true));
+                self.send(Command::SetPreview(Some(30)));
             }
             return;
         }
         self.capture.asked = None;
         if self.state.preview && self.capture.off_sent.is_none_or(|t| t.elapsed() > PATIENCE) {
             self.capture.off_sent = Some(Instant::now());
-            self.send(Command::SetPreview(false));
+            self.send(Command::SetPreview(None));
             ctx.request_repaint_after(PATIENCE);
         }
     }

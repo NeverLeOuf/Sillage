@@ -1,13 +1,18 @@
 //! Moteur simulé, pour l'interface et ses captures d'écran.
 
 use super::api::*;
+use super::modes::{self, Pc};
 use super::{Engine, Msg};
+use crate::bits::Codec;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
     let (tx, rx) = mpsc::channel::<Msg>();
-    let state = Arc::new(Mutex::new(State { keys: Settings::default().keys, free_disk: Some(412_000_000_000), ..Default::default() }));
+    let gpu = Gpu { name: "AMD Radeon RX 7900 XTX".into(), codecs: Codec::ALL.into(), problem: None };
+    let first = State { keys: Settings::default().keys, free_disk: Some(412_000_000_000), gpu: Some(gpu), voice_found: Some("discord".into()), ..Default::default() };
+    let state = Arc::new(Mutex::new(first));
+    plan(&mut state.lock().unwrap(), None);
     let shared = state.clone();
     let preview: Arc<Mutex<Option<Arc<Thumbnail>>>> = Default::default();
     let (images, mut n) = (preview.clone(), 0);
@@ -40,6 +45,12 @@ pub fn start(on_change: impl Fn() + Send + 'static) -> Engine {
                 (st.status, st.since) = (StreamStatus::Live, Some(Instant::now()));
             }
         }
+        if let Some(u) = s.upload.as_mut().filter(|u| u.running) {
+            u.kbps += 700;
+            u.running = u.kbps < 42_000;
+        }
+        let old = s.settings.clone();
+        plan(&mut s, Some(old));
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         for i in 0..3 {
             let wave = (0.5 + 0.35 * (t * (2.0 + i as f64)).sin()) as f32;
@@ -64,8 +75,12 @@ fn apply(s: &mut State, c: Command) {
         Command::ChooseSource(kind) => {
             s.source = Some(Source { kind, name: Some("Xonotic (xonotic.exe)".into()), size: Some((1920, 1080)), max_fps: Some(360.0), direct: Some(true), thumbnail: None });
         }
-        Command::SetPreview(on) => s.preview = on && s.source.is_some(),
-        Command::SetSettings(n) => s.settings = n,
+        Command::SetPreview(on) => s.preview = on.is_some() && s.source.is_some(),
+        Command::SetSettings(n) => {
+            let old = std::mem::replace(&mut s.settings, n);
+            plan(s, Some(old));
+        }
+        Command::TestUpload => s.upload = Some(Upload { running: true, ..Default::default() }),
         Command::StartRecording => {
             s.recording = Some(Recording { path: folder.join("Sillage 2026-12-25 21-46-03.mp4"), ..Default::default() });
         }
@@ -113,6 +128,13 @@ fn apply(s: &mut State, c: Command) {
         Command::Choose(_) => s.choices = None,
         Command::Quit => {}
     }
+}
+
+fn plan(s: &mut State, old: Option<Settings>) {
+    let upload = s.upload.as_ref().filter(|u| !u.running).map(|u| u.kbps);
+    let pc = Pc { codecs: Codec::ALL.into(), height: 1080, upload };
+    modes::apply(old.as_ref(), &mut s.settings, &pc);
+    (s.modes, s.stream_plan) = (modes::list(&pc), Some(modes::stream(&s.settings, &pc)));
 }
 
 /// Image de 480x270 : un dégradé et un carré blanc qui se déplace.

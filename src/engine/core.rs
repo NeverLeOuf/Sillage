@@ -482,9 +482,10 @@ impl Core {
                 std::thread::spawn(move || drop(tx.send(Msg::Cameras(camera::list()))));
                 Ok(())
             }
+            Command::TestUpload => Ok(()),
             Command::SetPreview(on) => {
-                self.watch = on;
-                if on {
+                self.watch = on.is_some();
+                if on.is_some() {
                     self.show_preview();
                 } else {
                     self.hide_preview();
