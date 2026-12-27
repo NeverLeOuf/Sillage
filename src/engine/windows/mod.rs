@@ -22,10 +22,11 @@ use std::process::Command;
 use std::sync::Once;
 pub use keys::{parse as parse_key, shortcuts, Keys, Shortcuts};
 use target::Target;
+use windows::core::w;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Console::SetConsoleOutputCP;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, CREATE_NO_WINDOW};
+use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, GetCurrentProcess, GetProcessTimes, CREATE_NO_WINDOW};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 
 type Res<T> = Result<T, String>;
@@ -47,6 +48,17 @@ fn com() {
     ONCE.call_once(|| unsafe {
         let _ = CoIncrementMTAUsage();
     });
+}
+
+/// Fait passer ce fil avant ceux du jeu, comme le font les programmes de son : il travaille une fraction de
+/// milliseconde par image, mais ne doit pas attendre son tour quand le jeu occupe tout le processeur.
+fn urgent() {
+    let mut task = 0;
+    unsafe {
+        if let Err(e) = AvSetMmThreadCharacteristicsW(w!("Capture"), &mut task) {
+            crate::log!("priorité normale ({})", e.message());
+        }
+    }
 }
 
 /// Réglages du programme à faire avant tout le reste.
