@@ -1,5 +1,6 @@
 //! Icône près de l'horloge : elle rappelle ce qui tourne et rouvre la fenêtre.
 
+use crate::hold::Hold;
 use super::{Shared, Wish};
 use crate::engine::api::{Command, State};
 use std::sync::Arc;
@@ -135,7 +136,7 @@ mod linux {
 
         pub fn update(&self, s: &State) {
             let look = Look::of(s);
-            if std::mem::replace(&mut *self.look.lock().unwrap(), look) != look {
+            if std::mem::replace(&mut *self.look.hold(), look) != look {
                 if let Some(h) = &self.handle {
                     h.update(|t| t.look = look);
                 }
@@ -184,7 +185,7 @@ mod windows {
             std::thread::spawn(move || {
                 let (s, k) = (shared.clone(), l.clone());
                 MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
-                    let look = *k.lock().unwrap();
+                    let look = *k.hold();
                     act(&s, look, e.id().as_ref());
                 })));
                 TrayIconEvent::set_event_handler(Some(move |e| {
@@ -208,7 +209,7 @@ mod windows {
                 let mut m = MSG::default();
                 while unsafe { GetMessageW(&mut m, None, 0, 0) }.0 > 0 {
                     if m.hwnd.is_invalid() && m.message == WM_APP {
-                        let look = *l.lock().unwrap();
+                        let look = *l.hold();
                         let _ = tray.set_tooltip(Some(look.title()));
                         let _ = tray.set_icon(icon(look));
                         tray.set_menu(Some(Box::new(menu(look))));
@@ -229,7 +230,7 @@ mod windows {
 
         pub fn update(&self, s: &State) {
             let look = Look::of(s);
-            if std::mem::replace(&mut *self.look.lock().unwrap(), look) != look {
+            if std::mem::replace(&mut *self.look.hold(), look) != look {
                 if let Some(t) = self.thread {
                     let _ = unsafe { PostThreadMessageW(t, WM_APP, WPARAM(0), LPARAM(0)) };
                 }

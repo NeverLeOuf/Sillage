@@ -4,6 +4,7 @@
 //! près de l'horloge.
 
 mod capture;
+mod gpu;
 mod scenes;
 mod settings;
 mod system;
@@ -14,6 +15,7 @@ mod tray;
 mod videos;
 mod widgets;
 
+use crate::hold::Hold;
 use crate::engine::{api::*, platform::remote, Engine};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -182,12 +184,12 @@ impl Shared {
     }
 
     fn wish(&self, w: Wish) {
-        let mut now = self.wish.lock().unwrap();
+        let mut now = self.wish.hold();
         if *now != Wish::Quit {
             *now = w;
         }
         self.woken.notify_all();
-        if let Some(c) = &*self.window.lock().unwrap() {
+        if let Some(c) = &*self.window.hold() {
             c.request_repaint();
         }
     }
@@ -197,7 +199,7 @@ impl Shared {
         let Some(engine) = self.engine.get() else { return };
         let s = engine.state();
         if s.replay.is_some() {
-            let mut w = self.waves.lock().unwrap();
+            let mut w = self.waves.hold();
             if w.last.is_none_or(|t| t.elapsed() >= Duration::from_millis(95)) {
                 w.last = Some(Instant::now());
                 w.levels.push_back(s.levels.iter().fold(0.0, |a, b| a.max(*b)));
@@ -206,11 +208,11 @@ impl Shared {
                 }
             }
         } else {
-            self.waves.lock().unwrap().levels.clear();
+            self.waves.hold().levels.clear();
         }
 
         let new = Seen::of(&s);
-        let old = self.seen.lock().unwrap().replace(new.clone()).unwrap_or_else(|| new.clone());
+        let old = self.seen.hold().replace(new.clone()).unwrap_or_else(|| new.clone());
         if new.shows != old.shows {
             self.wish(Wish::Show);
         }
@@ -221,11 +223,11 @@ impl Shared {
             }
         }
         if let Some(p) = new.screenshot.filter(|p| Some(p) != old.screenshot.as_ref()) {
-            *self.news.lock().unwrap() = Some((Instant::now(), "Capture d'écran enregistrée", p));
+            *self.news.hold() = Some((Instant::now(), "Capture d'écran enregistrée", p));
         }
         for (new, old, text) in [(new.clip, old.clip, "Clip gardé"), (new.recording, old.recording, "Vidéo enregistrée")] {
             if let Some(p) = new.filter(|p| Some(p) != old.as_ref()) {
-                *self.news.lock().unwrap() = Some((Instant::now(), text, p.clone()));
+                *self.news.hold() = Some((Instant::now(), text, p.clone()));
                 let image = engine.last_image();
                 if let Some(i) = image {
                     thumbs::save(&p, &i);
@@ -234,22 +236,22 @@ impl Shared {
         }
 
         // Sous Wayland, une fenêtre cachée cesse seulement d'être redessinée : c'est ainsi qu'on le sait.
-        let hidden = self.painted.lock().unwrap().is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+        let hidden = self.painted.hold().is_none_or(|t| t.elapsed() > Duration::from_secs(2));
         if s.preview && hidden {
             self.paused.store(true, Ordering::Relaxed);
             engine.send(Command::SetPreview(None));
         }
         tray.update(&s);
         // Recouverte par un jeu, la fenêtre ne dessine plus rien. Wayland s'en charge ; Windows, non.
-        if !front && self.handle.lock().unwrap().as_ref().is_some_and(system::covered) {
+        if !front && self.handle.hold().as_ref().is_some_and(system::covered) {
             return;
         }
         // À côté d'un jeu, rien ne presse : la fenêtre ne se redessine plus à chaque niveau de son.
         let pace = if front { Duration::from_millis(1) } else if s.preview { SLOW_PREVIEW } else { Duration::from_secs(1) };
-        let wait = pace.saturating_sub(self.painted.lock().unwrap().map_or(pace, |t| t.elapsed()));
+        let wait = pace.saturating_sub(self.painted.hold().map_or(pace, |t| t.elapsed()));
         // Un délai nul ferait dessiner deux images par nouveauté : egui en ajoute une pour finir la mise en page.
         let wait = wait.max(Duration::from_millis(1));
-        if let Some(c) = &*self.window.lock().unwrap() {
+        if let Some(c) = &*self.window.hold() {
             c.request_repaint_after(wait);
         }
     }
@@ -278,7 +280,7 @@ pub fn run(demo: bool, hidden: bool) {
     }
     loop {
         let wish = {
-            let mut w = shared.wish.lock().unwrap();
+            let mut w = shared.wish.hold();
             while *w == Wish::None {
                 w = shared.woken.wait(w).unwrap();
             }
@@ -291,9 +293,9 @@ pub fn run(demo: bool, hidden: bool) {
             break;
         }
         let r = window(&shared);
-        *shared.window.lock().unwrap() = None;
-        *shared.painted.lock().unwrap() = None;
-        *shared.handle.lock().unwrap() = None;
+        *shared.window.hold() = None;
+        *shared.painted.hold() = None;
+        *shared.handle.hold() = None;
         shared.front.store(false, Ordering::Relaxed);
         engine.send(Command::SetPreview(None));
         system::give_back_memory();
@@ -328,9 +330,11 @@ fn window(shared: &Arc<Shared>) -> eframe::Result {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            *shared.window.lock().unwrap() = Some(cc.egui_ctx.clone());
-            *shared.handle.lock().unwrap() = system::handle(cc);
-            Ok(Box::new(App::new(shared)))
+            *shared.window.hold() = Some(cc.egui_ctx.clone());
+            *shared.handle.hold() = system::handle(cc);
+            let mut app = App::new(shared);
+            app.capture.importer = cc.get_proc_address.as_ref().and_then(|load| gpu::Importer::new(&**load));
+            Ok(Box::new(app))
         }),
     )
 }
@@ -403,7 +407,7 @@ impl App {
         const PAUSE: Duration = Duration::from_millis(150);
         match self.changed_at {
             Some(t) if t.elapsed() >= PAUSE => {
-                let image = |s: &Settings| (s.mode, s.codec, s.quality, s.record_kbps, s.max_height, s.fps);
+                let image = |s: &Settings| (s.mode, s.codec, s.quality, s.record_kbps, s.max_height, s.fps, s.qp, s.key_seconds);
                 // L'image des derniers instants ne change pas en route : ils repartent de zéro.
                 let restart = self.state.replay.is_some() && self.state.recording.is_none() && image(&self.draft) != image(&self.state.settings);
                 if restart && ctx.input(|i| i.pointer.any_down()) {
@@ -531,19 +535,19 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, window: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(t) = self.last_frame {
             std::thread::sleep(FASTEST_FRAME.saturating_sub(t.elapsed()));
         }
         self.last_frame = Some(Instant::now());
-        *self.shared.painted.lock().unwrap() = self.last_frame;
+        *self.shared.painted.hold() = self.last_frame;
         self.state = self.engine.state();
         self.watch_front(&ctx);
-        let wish = *self.shared.wish.lock().unwrap();
+        let wish = *self.shared.wish.hold();
         match wish {
             Wish::Show => {
-                *self.shared.wish.lock().unwrap() = Wish::None;
+                *self.shared.wish.hold() = Wish::None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             // La demande reste en place : elle arrête aussi la boucle de `run`.
@@ -551,6 +555,7 @@ impl eframe::App for App {
             Wish::None => {}
         }
         self.ask_preview(&ctx);
+        self.receive_preview(&ctx, window);
         let (settings, prefs) = (self.draft.clone(), self.prefs.clone());
 
         let bar = |m: i8| egui::Frame::new().fill(theme::BAR).inner_margin(egui::Margin::symmetric(m, 0));

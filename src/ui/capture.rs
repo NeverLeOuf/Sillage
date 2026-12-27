@@ -1,5 +1,6 @@
 //! Écran principal : l'aperçu, les derniers instants et les commandes.
 
+use crate::hold::Hold;
 use super::theme::{self, icon};
 use super::widgets::*;
 use super::{App, Tab};
@@ -7,7 +8,7 @@ use crate::bits::Codec;
 use crate::engine::api::*;
 use eframe::egui::{self, pos2, vec2, Align, Align2, Button, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// Au-delà, une demande restée sans effet est considérée comme refusée.
@@ -15,9 +16,15 @@ const PATIENCE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub struct Capture {
+    /// Ouvre les images restées sur la carte. `None` : elles passent par la mémoire.
+    pub importer: Option<super::gpu::Importer>,
     texture: Option<egui::TextureHandle>,
-    /// Image déjà envoyée à la carte graphique.
-    shown: Option<Arc<Thumbnail>>,
+    /// Ce qui est affiché, et sa taille.
+    view: Option<(egui::TextureId, u32, u32)>,
+    /// Dernière image reçue, sans la retenir : le moteur la réutilise.
+    received: Weak<PreviewFrame>,
+    /// L'image affichée est celle du direct, pas un souvenir.
+    live: bool,
     /// Source pour laquelle l'aperçu a été demandé, et quand. `None` : à demander.
     asked: Option<Instant>,
     /// Images par seconde demandées.
@@ -50,21 +57,21 @@ pub fn codec_name(c: Codec) -> &'static str {
 }
 
 impl Capture {
-    fn upload(&mut self, ctx: &egui::Context, image: &Arc<Thumbnail>) {
-        if self.shown.as_ref().is_some_and(|s| Arc::ptr_eq(s, image)) {
-            return;
-        }
+    fn upload(&mut self, ctx: &egui::Context, image: &Thumbnail) {
         let size = [image.width as usize, image.height as usize];
         if image.rgba.len() != size[0] * size[1] * 4 {
             return;
         }
         // L'image est opaque : aucune conversion de transparence à faire.
         let pixels = egui::ColorImage::from_rgba_premultiplied(size, &image.rgba);
-        match &mut self.texture {
-            Some(t) => t.set(pixels, egui::TextureOptions::LINEAR),
-            None => self.texture = Some(ctx.load_texture("aperçu", pixels, egui::TextureOptions::LINEAR)),
-        }
-        self.shown = Some(image.clone());
+        let texture = match &mut self.texture {
+            Some(t) => {
+                t.set(pixels, egui::TextureOptions::LINEAR);
+                t.id()
+            }
+            None => self.texture.insert(ctx.load_texture("aperçu", pixels, egui::TextureOptions::LINEAR)).id(),
+        };
+        self.view = Some((texture, image.width, image.height));
     }
 }
 
@@ -86,7 +93,7 @@ impl App {
             if new || self.state.preview && self.capture.rate != rate {
                 self.capture.asked.get_or_insert_with(Instant::now);
                 self.capture.rate = rate;
-                self.send(Command::SetPreview(rate.map(|fps| Preview { fps, gpu: false })));
+                self.send(Command::SetPreview(rate.map(|fps| Preview { fps, gpu: self.capture.importer.is_some() })));
             }
             return;
         }
@@ -100,9 +107,37 @@ impl App {
         }
     }
 
+    /// Prend la dernière image du moteur, une seule fois, et la lui rend aussitôt.
+    pub fn receive_preview(&mut self, ctx: &egui::Context, window: &mut eframe::Frame) {
+        let c = &mut self.capture;
+        let frame = if self.state.preview { self.engine.preview() } else { None };
+        c.live = frame.is_some();
+        if let Some(f) = frame.filter(|f| c.received.as_ptr() != Arc::as_ptr(f)) {
+            c.received = Arc::downgrade(&f);
+            match (&f.image, &mut c.importer) {
+                (PreviewImage::Cpu(t), _) => c.upload(ctx, t),
+                (PreviewImage::Gpu(shared), Some(i)) => match i.show(window, &f, shared) {
+                    Ok(id) => c.view = Some((id, f.width, f.height)),
+                    Err(e) => {
+                        crate::log!("aperçu par la mémoire : {e}");
+                        // Sans lui, la prochaine demande dira au moteur de passer par la mémoire.
+                        (c.importer, c.rate) = (None, None);
+                        ctx.request_repaint();
+                    }
+                },
+                (PreviewImage::Gpu(_), None) => {}
+            }
+        }
+        if c.view.is_none() {
+            if let Some(t) = self.state.source.as_ref().and_then(|s| s.thumbnail.clone()) {
+                c.upload(ctx, &t);
+            }
+        }
+    }
+
     fn choose_source(&mut self, kind: SourceKind) {
         self.capture.asked = None;
-        self.capture.shown = None;
+        self.capture.view = None;
         self.send(Command::ChooseSource(kind));
     }
 
@@ -179,35 +214,27 @@ impl App {
 
     fn preview(&mut self, ui: &mut Ui) {
         let area = ui.available_rect_before_wrap().shrink2(vec2(12.0, 0.0));
-        let live = self.state.preview.then(|| self.engine.preview()).flatten().and_then(|f| match &f.image {
-            PreviewImage::Cpu(t) => Some(t.clone()),
-            PreviewImage::Gpu(_) => None,
-        });
-        let still = self.state.source.as_ref().and_then(|s| s.thumbnail.clone());
-        // En veille, la dernière image vue vaut mieux que celle du début.
-        let last = self.capture.shown.clone().filter(|_| self.state.source.is_some());
-        let image = if self.prefs.preview { live.clone().or(last).or(still) } else { None };
-        if let Some(i) = &image {
-            self.capture.upload(ui.ctx(), i);
-        }
-        let ratio = image.as_ref().map_or(16.0 / 9.0, |i| i.width as f32 / i.height.max(1) as f32);
+        let live = self.capture.live;
+        // En veille, la dernière image vue reste, assombrie.
+        let view = self.capture.view.filter(|_| self.prefs.preview && self.state.source.is_some());
+        let ratio = view.map_or(16.0 / 9.0, |(_, w, h)| w as f32 / h.max(1) as f32);
         let size = if area.width() / area.height() > ratio { vec2(area.height() * ratio, area.height()) } else { vec2(area.width(), area.width() / ratio) };
         let rect = Rect::from_center_size(area.center(), size);
         ui.painter().rect_filled(area, 8, theme::FIELD);
 
-        if let (Some(t), true) = (&self.capture.texture, image.is_some()) {
+        if let Some((id, ..)) = view {
             // Une image fixe est assombrie, pour ne pas passer pour le direct.
-            let tint = if live.is_some() { Color32::WHITE } else { Color32::from_gray(90) };
-            egui::Image::new((t.id(), rect.size())).corner_radius(8).tint(tint).paint_at(ui, rect);
+            let tint = if live { Color32::WHITE } else { Color32::from_gray(90) };
+            egui::Image::new((id, rect.size())).corner_radius(8).tint(tint).paint_at(ui, rect);
         }
         if self.state.source.is_none() {
             return self.first_choice(ui, area);
         }
         if !self.prefs.preview {
             centered(ui.painter(), area, "Aperçu masqué", theme::DIM);
-        } else if live.is_none() && !self.front() {
+        } else if !live && !self.front() {
             centered(ui.painter(), rect, "Aperçu en veille : il ne prend rien au jeu.", theme::TEXT);
-        } else if live.is_none() {
+        } else if !live {
             let waiting = self.state.busy || self.capture.asked.is_none_or(|t| t.elapsed() < PATIENCE);
             if waiting {
                 centered(ui.painter(), rect, "L'aperçu démarre…", theme::TEXT);
@@ -219,7 +246,7 @@ impl App {
                 }
             }
         }
-        if live.is_some() {
+        if live {
             self.edit_layers(ui, rect);
         }
         let (width, edge) = if self.state.recording.is_some() { (2.0, theme::RED) } else { (1.0, theme::LINE) };
@@ -230,7 +257,7 @@ impl App {
     /// Annonce le dernier fichier écrit, en bas de l'aperçu.
     fn news(&mut self, ui: &mut Ui, area: Rect) {
         const SHOWN: Duration = Duration::from_secs(6);
-        let news = self.shared.news.lock().unwrap().clone();
+        let news = self.shared.news.hold().clone();
         let Some((_, text, path)) = news.filter(|n| n.0.elapsed() < SHOWN) else { return };
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         let width = area.width().min(420.0) - 24.0;
@@ -328,7 +355,7 @@ impl App {
         p.rect_filled(band, 6, theme::FIELD);
         if on {
             let from = x(self.prefs.keep as f32);
-            let waves = self.shared.waves.lock().unwrap();
+            let waves = self.shared.waves.hold();
             p.rect_filled(Rect::from_x_y_ranges(from..=band.right(), band.y_range()), 6, theme::KEPT);
             // Un trait tous les 3 pixels : le plus fort des niveaux de cet intervalle.
             let n = (band.width() / 3.0) as usize;
@@ -413,7 +440,7 @@ impl App {
         let d = &self.draft;
         let own = format!("{}, {}, {} images/s", codec_name(d.codec), d.max_height.map_or("taille de la source".into(), |h| format!("{h}p")), d.fps);
         if self.state.recording.is_some() {
-            let name = MODES.iter().find(|m| m.0 == d.mode).map_or("Personnalisé", |m| m.2);
+            let name = MODES.iter().find(|m| m.0 == d.mode).map_or("Expert", |m| m.2);
             ui.label(small(format!("Mode {name}. Il se change à l'arrêt.")));
             return;
         }
@@ -431,7 +458,7 @@ impl App {
                     chosen = Some(mode);
                 }
             }
-            if choice_card(ui, d.mode == Mode::Custom, icon::SLIDERS, "Personnalisé", "", if d.mode == Mode::Custom { &own } else { "Pour tout régler soi-même" }).clicked() {
+            if choice_card(ui, d.mode == Mode::Custom, icon::SLIDERS, "Expert", "", if d.mode == Mode::Custom { &own } else { "Pour tout régler soi-même" }).clicked() {
                 chosen = Some(Mode::Custom);
             }
         });
@@ -489,7 +516,33 @@ impl App {
                 segments(ui, &mut d.codec, &codecs);
             });
             line(ui, "Images/s", &mut |ui| {
-                segments(ui, &mut d.fps, &[(30, "30"), (60, "60"), (120, "120")]);
+                select(ui, "cadence", ui.available_width(), d.fps.to_string(), |ui| {
+                    for f in [30, 60, 90, 120, 144, 165, 240] {
+                        ui.selectable_value(&mut d.fps, f, f.to_string());
+                    }
+                });
+            });
+            if d.quality != Quality::Custom {
+                line(ui, "QP", &mut |ui| {
+                    let mut own = d.qp.is_some();
+                    if switch(ui, &mut own, "Choisir le QP").on_hover_text("Finesse de l'image. Plus bas : plus net, et des fichiers plus gros. Éteint : selon la qualité choisie.").changed() {
+                        d.qp = own.then_some(21);
+                    }
+                    match &mut d.qp {
+                        Some(q) => drop(ui.add(egui::DragValue::new(q).range(0..=51))),
+                        None => drop(ui.label(small("Selon la qualité"))),
+                    }
+                });
+            }
+            line(ui, "Image clé", &mut |ui| {
+                let mut own = d.key_seconds.is_some();
+                if switch(ui, &mut own, "Choisir l'intervalle").on_hover_text("Temps entre deux images complètes (GOP). Court : coupe plus précise, fichiers plus gros.").changed() {
+                    d.key_seconds = own.then_some(2);
+                }
+                match &mut d.key_seconds {
+                    Some(k) => drop(ui.add(egui::DragValue::new(k).range(1..=10).suffix(" s"))),
+                    None => drop(ui.label(small("Automatique"))),
+                }
             });
         }
     }
